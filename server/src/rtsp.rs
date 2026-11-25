@@ -1528,7 +1528,7 @@ pub(crate) fn rtsp_sdp(video_fmtp: Option<&str>) -> String {
         sdp,
         "v=0\r\n\
          o=- 0 0 IN IP4 127.0.0.1\r\n\
-         s= \r\n\
+         s=VRCStreamer\r\n\
          c=IN IP4 0.0.0.0\r\n\
          t=0 0\r\n\
          a=range:npt=now-\r\n\

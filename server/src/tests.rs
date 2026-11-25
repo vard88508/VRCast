@@ -1243,6 +1243,7 @@ fn rtcp_rtp_timestamp_projects_from_latest_media_time() {
 fn rtsp_sdp_describes_live_aggregate_session() {
     let sdp = rtsp_sdp(Some(TEST_VIDEO_FMTP));
 
+    assert!(sdp.contains("\r\ns=VRCStreamer\r\n"));
     assert!(sdp.contains("a=range:npt=now-\r\n"));
     assert!(sdp.contains("a=control:*\r\n"));
     assert!(sdp.contains("m=video 0 RTP/AVP 96\r\n"));
