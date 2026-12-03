@@ -6,14 +6,12 @@ use super::limits::{
     TokenBucket, try_acquire_connection, try_acquire_listener_ip, try_acquire_streamer_ip,
 };
 use super::media::{
-    StreamerMediaFrame, h264_sdp_fmtp, inspect_h264_access_unit, parse_streamer_media_frame,
-    validate_aac_access_unit,
+    H264AccessUnit, StreamerMediaFrame, parse_streamer_media_frame, validate_aac_access_unit,
 };
 use super::rtsp::{
-    RTSP_CONTROL_BURST_SECS, RTSP_CONTROL_MESSAGES_PER_SECOND, RtpClock, RtpMediaTimeline,
-    RtpPacketWriter, RtpState, RtspInput, RtspSession, RtspTrack, build_rtcp_sender_report,
-    parse_rtsp_target, project_rtp_timestamp, read_rtsp_input, rtsp_rtp_info,
-    select_rtsp_interleaved_channel, with_write_timeout,
+    RtpClock, RtpMediaTimeline, RtpPacketWriter, RtpState, RtspInput, RtspSession, RtspTrack,
+    build_rtcp_sender_report, parse_rtsp_target, project_rtp_timestamp, read_rtsp_input,
+    rtsp_rtp_info, select_rtsp_interleaved_channel, with_write_timeout,
 };
 use super::websocket::{
     MediaTimestampNormalizer, is_websocket_disconnect_noise, parse_stream_start,
@@ -30,6 +28,8 @@ const TEST_VIDEO_FMTP: &str =
     "packetization-mode=1; profile-level-id=42e01f; sprop-parameter-sets=Z0LgHw==,aM48gA==";
 
 type TestSocket = BufReader<tokio::net::TcpStream>;
+
+mod cluster_mode;
 
 struct ConfigTestDir(PathBuf);
 
@@ -63,6 +63,7 @@ fn config_layers_files_then_environment_without_mutating_environment() {
     let load = || Config::from_sources(&directory.0, []).unwrap();
     let defaults = load();
     assert_eq!(defaults.server_name, "Self-Hosted Instance");
+    assert_eq!(defaults.max_http_requests_per_ip_per_minute, 60);
     assert_eq!(
         defaults.video_qualities,
         parse_video_qualities(DEFAULT_VIDEO_QUALITIES).unwrap()
@@ -77,15 +78,16 @@ fn config_layers_files_then_environment_without_mutating_environment() {
             "VIDEO=false\n",
             "RUST_LOG=debug\n",
             "MAX_CONNECTIONS=90\n",
+            "MAX_HTTP_REQUESTS_PER_IP_PER_MINUTE=23\n",
             "AVAILABLE_VIDEO_QUALITY=1440x1080*60/6000\n",
         ),
     )
     .unwrap();
     let conf = load();
     assert_eq!(conf.server_name, "Config server");
-    assert!(!conf.video_enabled);
+    assert!(conf.video_qualities.is_empty());
     assert_eq!(conf.log_filter, "debug");
-    assert_eq!(conf.video_qualities[0].width, 1440);
+    assert_eq!(conf.max_http_requests_per_ip_per_minute, 23);
 
     fs::write(
         directory.0.join(".env"),
@@ -101,7 +103,7 @@ fn config_layers_files_then_environment_without_mutating_environment() {
     assert_eq!(combined.server_name, "Env server");
     assert_eq!(combined.server_description, "Shared configuration");
     assert!(combined.passwords.is_empty());
-    assert!(combined.video_enabled);
+    assert_eq!(combined.video_qualities[0].width, 1440);
     assert_eq!(combined.max_connections, 0);
 
     let config = Config::from_sources(
@@ -119,6 +121,24 @@ fn config_layers_files_then_environment_without_mutating_environment() {
 
     fs::remove_file(directory.0.join("VRCast.conf")).unwrap();
     assert_eq!(load().server_name, "Env server");
+}
+
+#[test]
+fn video_preset_validation_only_applies_to_video_servers() {
+    let directory = ConfigTestDir::new();
+    for presets in ["", "invalid"] {
+        let load = |enabled: &str| {
+            Config::from_sources(
+                &directory.0,
+                [
+                    ("VIDEO".into(), enabled.into()),
+                    ("AVAILABLE_VIDEO_QUALITY".into(), presets.into()),
+                ],
+            )
+        };
+        assert!(load("false").unwrap().video_qualities.is_empty());
+        assert!(load("true").is_err());
+    }
 }
 
 #[test]
@@ -217,6 +237,7 @@ fn config_validates_merged_limits_addresses_and_tls_pair() {
         ("VIDEO_INGEST_BURST_SECS", "invalid"),
         ("TLS_KEY_PATH", "none"),
         ("BIND_ADDR", "invalid"),
+        ("TRUST_LOOPBACK_PROXY", "true"),
         ("ROOT_REDIRECT_URL", "javascript:alert(1)"),
         ("AVAILABLE_VIDEO_QUALITY", "invalid"),
     ] {
@@ -252,22 +273,32 @@ async fn recv_ws(socket: &mut TestSocket) -> (u8, Vec<u8>) {
     .unwrap()
 }
 
-async fn start_test_stream(socket: &mut TestSocket, config: &str) {
+async fn start_test_stream(socket: &mut TestSocket, config: &str) -> serde_json::Value {
     send_ws(socket, 1, config.as_bytes()).await;
     let (opcode, body) = recv_ws(socket).await;
     assert_eq!(opcode, 1, "{}", String::from_utf8_lossy(&body));
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["type"],
-        "ready"
-    );
+    let ready: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(ready["type"], "ready");
+    ready
 }
 
 async fn http_get(address: SocketAddr, path: &str) -> (String, String) {
+    http_request(address, "GET", path, "").await
+}
+
+async fn http_request(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &str,
+) -> (String, String) {
     let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
     socket
         .write_all(
-            format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")
-                .as_bytes(),
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{headers}Connection: close\r\n\r\n"
+            )
+            .as_bytes(),
         )
         .await
         .unwrap();
@@ -307,7 +338,7 @@ fn stream_configuration_is_explicit_and_validated() {
         assert!(parse_stream_start(invalid, &config).is_err(), "{invalid}");
     }
     assert!(parse_stream_start(&" ".repeat(513), &config).is_err());
-    config.video_enabled = false;
+    config.video_qualities.clear();
     assert!(
         parse_stream_start(
             r#"{"mode":"video","video_quality":"1280x720*30/2000"}"#,
@@ -319,10 +350,12 @@ fn stream_configuration_is_explicit_and_validated() {
 }
 
 #[tokio::test]
-async fn http_api_omits_optional_flag_and_uses_only_mode_counters() {
-    for official in [false, true] {
+async fn http_info_reports_configured_tracks_and_mode_counters() {
+    for video in [false, true] {
         let mut config = test_config();
-        config.official_public = official;
+        if !video {
+            config.video_qualities.clear();
+        }
         config.server_name = "A \"quoted\" server".into();
         let state = test_state(config);
         state.streams.audio.store(2, Ordering::Release);
@@ -333,13 +366,15 @@ async fn http_api_omits_optional_flag_and_uses_only_mode_counters() {
         let (headers, body) = http_get(address, "/info").await;
         assert!(headers.starts_with("HTTP/1.1 200"));
         let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(info["name"], "A \"quoted\" server");
         assert_eq!(info["audio_streams"], 2);
         assert_eq!(info["video_streams"], 3);
         assert_eq!(info["audio_listeners"], 4);
         assert_eq!(info["video_listeners"], 5);
-        assert_eq!(info.get("official_public").is_some(), official);
+        assert_eq!(info["video"], video);
         for key in [
+            "official_public",
             "active_streamers",
             "active_streams",
             "active_listeners",
@@ -350,7 +385,11 @@ async fn http_api_omits_optional_flag_and_uses_only_mode_counters() {
         ] {
             assert!(info.get(key).is_none());
         }
-        assert_eq!(info["video_qualities"][0], "1280x720*30/2000");
+        if video {
+            assert_eq!(info["video_qualities"][0], "1280x720*30/2000");
+        } else {
+            assert_eq!(info["video_qualities"], serde_json::json!([]));
+        }
         assert_eq!(http_get(address, "/status").await.1, "ok\n");
         for path in ["/", "/anything", "/stats", "/healthz", "/ingest"] {
             let (headers, _) = http_get(address, path).await;
@@ -362,9 +401,62 @@ async fn http_api_omits_optional_flag_and_uses_only_mode_counters() {
 }
 
 #[tokio::test]
+async fn private_server_info_requires_a_password_before_returning_metadata() {
+    let mut config = test_config();
+    config.passwords = vec!["first".into(), "sëcret:two".into()];
+    config.allowed_origins = vec!["https://vrcast.net".into()];
+    let (address, task) = test_http_server(test_state(config)).await;
+    let origin = "Origin: https://vrcast.net\r\n";
+    let header = |password: &str| {
+        format!(
+            "{origin}Authorization: Basic {}\r\n",
+            STANDARD.encode(format!(":{password}"))
+        )
+    };
+    for auth in [
+        origin.to_string(),
+        header("wrong"),
+        format!("{origin}Authorization: Basic ???\r\n"),
+    ] {
+        let (headers, body) = http_request(address, "GET", "/info?password=first", &auth).await;
+        assert!(headers.starts_with("HTTP/1.1 401"));
+        assert!(headers.contains("cache-control: no-store"));
+        assert!(headers.contains("access-control-allow-origin: https://vrcast.net"));
+        assert_eq!(body, "invalid server password\n");
+    }
+    assert!(
+        http_request(address, "HEAD", "/info", origin)
+            .await
+            .0
+            .starts_with("HTTP/1.1 401")
+    );
+    let preflight = format!(
+        "{origin}Access-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: authorization\r\n"
+    );
+    let (headers, body) = http_request(address, "OPTIONS", "/info", &preflight).await;
+    assert!(headers.starts_with("HTTP/1.1 204"));
+    assert!(headers.contains("access-control-allow-headers: Authorization"));
+    assert!(body.is_empty());
+    let (headers, _) = http_request(
+        address,
+        "OPTIONS",
+        "/info",
+        "Origin: https://other.example\r\n",
+    )
+    .await;
+    assert!(!headers.contains("access-control-allow-origin"));
+    for password in ["first", "sëcret:two"] {
+        let (headers, body) = http_request(address, "GET", "/info", &header(password)).await;
+        assert!(headers.starts_with("HTTP/1.1 200"));
+        assert!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["name"].is_string());
+    }
+    task.abort();
+}
+
+#[tokio::test]
 async fn http_rate_limit_covers_unknown_paths_and_invalid_upgrades() {
     let mut config = test_config();
-    config.max_http_requests_per_ip = 2;
+    config.max_http_requests_per_ip_per_minute = 2;
     let (address, server) = test_http_server(test_state(config)).await;
     assert!(
         http_get(address, "/unknown")
@@ -385,15 +477,60 @@ async fn http_rate_limit_covers_unknown_paths_and_invalid_upgrades() {
 }
 
 #[tokio::test]
+async fn loopback_proxy_keeps_http_and_streamer_ip_limits_separate() {
+    for (trusted, different_ip_status) in [(true, "101"), (false, "429")] {
+        let mut config = test_config();
+        config.trust_loopback_proxy = trusted;
+        config.max_http_requests_per_ip_per_minute = 2;
+        config.max_streamers_per_ip = 1;
+        config.max_streamers = 0;
+        let (address, server) = test_http_server(test_state(config)).await;
+        let first = "a".repeat(STREAM_CODE_BYTES);
+        let second = "b".repeat(STREAM_CODE_BYTES);
+        let first_ip = "X-Real-IP: 192.0.2.1\r\n";
+        let other_ip = "X-Real-IP: 192.0.2.2\r\n";
+        let (status, _first_socket) = test_stream_connect(address, &first, first_ip).await;
+        assert!(status.starts_with("HTTP/1.1 101"));
+        let (status, _) = test_stream_connect(address, &second, first_ip).await;
+        assert!(status.starts_with("HTTP/1.1 429"));
+        let (status, _second_socket) = test_stream_connect(address, &second, other_ip).await;
+        assert!(status.starts_with(&format!("HTTP/1.1 {different_ip_status}")));
+        let (status, _) = test_stream_connect(address, &second, first_ip).await;
+        assert!(status.starts_with("HTTP/1.1 429"));
+        server.abort();
+    }
+}
+
+#[test]
+fn mapped_addresses_share_an_ip_identity_without_trusting_external_headers() {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-real-ip", HeaderValue::from_static("::ffff:192.0.2.1"));
+    let ip: IpAddr = "192.0.2.1".parse().unwrap();
+    let mapped_loopback = "::ffff:127.0.0.1".parse().unwrap();
+    assert_eq!(http_client_ip(mapped_loopback, &headers, true), ip);
+    assert_eq!(
+        http_client_ip(mapped_loopback, &headers, false),
+        IpAddr::from([127, 0, 0, 1])
+    );
+    let external = "::ffff:192.0.2.2".parse().unwrap();
+    assert_eq!(
+        http_client_ip(external, &headers, true),
+        IpAddr::from([192, 0, 2, 2])
+    );
+}
+
+#[tokio::test]
 async fn stream_start_and_close_update_counts_and_release_reservation() {
-    let state = test_state(test_config());
+    let mut config = test_config();
+    config.max_h264_frame_bytes = 700_000;
+    let state = test_state(config);
     let code = "a".repeat(STREAM_CODE_BYTES);
     let (address, server) = test_http_server(state.clone()).await;
     for mode in [StreamMode::Audio, StreamMode::Video] {
-        let (status, mut socket) = test_stream_connect(address, &code).await;
+        let (status, mut socket) = test_stream_connect(address, &code, "").await;
         assert!(status.starts_with("HTTP/1.1 101"));
         assert_eq!(state.streams.counter(mode).load(Ordering::Acquire), 0);
-        start_test_stream(
+        let ready = start_test_stream(
             &mut socket,
             match mode {
                 StreamMode::Audio => r#"{"mode":"audio"}"#,
@@ -401,8 +538,14 @@ async fn stream_start_and_close_update_counts_and_release_reservation() {
             },
         )
         .await;
+        assert_eq!(
+            ready
+                .get("max_h264_frame_bytes")
+                .map(|v| v.as_u64().unwrap()),
+            (mode == StreamMode::Video).then_some(700_000)
+        );
         assert_eq!(state.streams.counter(mode).load(Ordering::Acquire), 1);
-        let (status, _) = test_stream_connect(address, &code).await;
+        let (status, _) = test_stream_connect(address, &code, "").await;
         assert!(status.starts_with("HTTP/1.1 409"));
         send_ws(&mut socket, 8, &1000_u16.to_be_bytes()).await;
         assert_eq!(recv_ws(&mut socket).await.0, 8);
@@ -435,7 +578,7 @@ async fn websocket_rejects_early_media_video_in_audio_mode_and_reconfiguration()
         let state = test_state(test_config());
         let (address, server) = test_http_server(state).await;
         let (status, mut socket) =
-            test_stream_connect(address, &"a".repeat(STREAM_CODE_BYTES)).await;
+            test_stream_connect(address, &"a".repeat(STREAM_CODE_BYTES), "").await;
         assert!(status.starts_with("HTTP/1.1 101"));
         if start {
             start_test_stream(&mut socket, r#"{"mode":"audio"}"#).await;
@@ -471,12 +614,13 @@ fn rtsp_audio_suffix_and_track_are_independent() {
     assert!(parse_rtsp_target(&format!("/{id}{id}")).is_none());
 }
 
-async fn rtsp_request(
+async fn expect_rtsp(
     socket: &mut TestSocket,
     method: &str,
     uri: &str,
     extra: &str,
-) -> (String, String) {
+    status: u16,
+) -> String {
     socket
         .get_mut()
         .write_all(format!("{method} {uri} RTSP/1.0\r\nCSeq: 1\r\n{extra}\r\n").as_bytes())
@@ -485,10 +629,7 @@ async fn rtsp_request(
     tokio::time::timeout(Duration::from_secs(5), async {
         // Skip any already queued interleaved RTP/RTCP before the response.
         while socket.fill_buf().await.unwrap().first() == Some(&b'$') {
-            let mut header = [0; 4];
-            socket.read_exact(&mut header).await.unwrap();
-            let mut payload = vec![0; u16::from_be_bytes([header[2], header[3]]) as usize];
-            socket.read_exact(&mut payload).await.unwrap();
+            read_interleaved(socket).await;
         }
         let mut headers = String::new();
         let mut length = 0;
@@ -506,10 +647,30 @@ async fn rtsp_request(
         }
         let mut body = vec![0; length];
         socket.read_exact(&mut body).await.unwrap();
-        (headers, String::from_utf8(body).unwrap())
+        assert!(
+            headers.starts_with(&format!("RTSP/1.0 {status} ")),
+            "{method} {uri}: {headers}"
+        );
+        String::from_utf8(body).unwrap()
     })
     .await
     .unwrap()
+}
+
+async fn expect_setup(socket: &mut TestSocket, uri: &str, track: u8, status: u16) {
+    let channel = 2 * track;
+    let transport = format!(
+        "Transport: RTP/AVP/TCP;unicast;interleaved={channel}-{}\r\n",
+        channel + 1
+    );
+    expect_rtsp(
+        socket,
+        "SETUP",
+        &format!("{uri}/trackID={track}"),
+        &transport,
+        status,
+    )
+    .await;
 }
 
 async fn test_rtsp_server(state: Arc<AppState>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
@@ -528,42 +689,12 @@ async fn rtsp_control_flood_closes_only_the_offending_connection() {
             let uri = format!("rtsp://{address}/0123456789abcdef0123456789abcdef/audio");
             let mut healthy =
                 BufReader::new(tokio::net::TcpStream::connect(address).await.unwrap());
-            assert!(
-                rtsp_request(&mut healthy, "OPTIONS", &uri, "")
-                    .await
-                    .0
-                    .starts_with("RTSP/1.0 200")
-            );
-            assert!(
-                rtsp_request(&mut socket, "OPTIONS", &uri, "")
-                    .await
-                    .0
-                    .starts_with("RTSP/1.0 200")
-            );
+            expect_rtsp(&mut healthy, "OPTIONS", &uri, "", 200).await;
+            expect_rtsp(&mut socket, "OPTIONS", &uri, "", 200).await;
             if playing {
-                assert!(
-                    rtsp_request(&mut socket, "DESCRIBE", &uri, "")
-                        .await
-                        .0
-                        .starts_with("RTSP/1.0 200")
-                );
-                assert!(
-                    rtsp_request(
-                        &mut socket,
-                        "SETUP",
-                        &format!("{uri}/trackID=0"),
-                        "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n",
-                    )
-                    .await
-                    .0
-                    .starts_with("RTSP/1.0 200")
-                );
-                assert!(
-                    rtsp_request(&mut socket, "PLAY", &uri, "")
-                        .await
-                        .0
-                        .starts_with("RTSP/1.0 200")
-                );
+                expect_rtsp(&mut socket, "DESCRIBE", &uri, "", 200).await;
+                expect_setup(&mut socket, &uri, 0, 200).await;
+                expect_rtsp(&mut socket, "PLAY", &uri, "", 200).await;
             }
             let message: &[u8] = if interleaved {
                 b"$\x01\x00\x08\x80\xc9\x00\x01\x00\x00\x00\x01"
@@ -598,12 +729,7 @@ async fn rtsp_control_flood_closes_only_the_offending_connection() {
             assert_eq!(state.active_listeners.load(Ordering::Acquire), 0);
             assert!(state.channels.read().unwrap().is_empty());
 
-            assert!(
-                rtsp_request(&mut healthy, "OPTIONS", &uri, "")
-                    .await
-                    .0
-                    .starts_with("RTSP/1.0 200")
-            );
+            expect_rtsp(&mut healthy, "OPTIONS", &uri, "", 200).await;
             server.abort();
         }
     }
@@ -630,36 +756,25 @@ async fn audio_view_remains_audio_and_stays_connected_across_video_sessions() {
     let (address, server) = test_rtsp_server(state.clone()).await;
     let mut socket = BufReader::new(tokio::net::TcpStream::connect(address).await.unwrap());
     let uri = format!("rtsp://{address}/{key}/audio");
-    let (status, sdp) = rtsp_request(
+    let sdp = expect_rtsp(
         &mut socket,
         "DESCRIBE",
         &uri,
         "User-Agent: AndroidXMedia3/1.8\r\n",
+        200,
     )
     .await;
-    assert!(status.starts_with("RTSP/1.0 200"));
+    assert!(sdp.contains("\r\ns=VRCast\r\n"));
     assert!(!sdp.contains("video"));
     assert!(!sdp.contains("H264"));
     assert!(sdp.contains("m=audio 0 RTP/AVP 97\r\n"));
     assert!(sdp.contains("a=control:trackID=0\r\n"));
     assert!(!sdp.contains("trackID=1"));
-    let (status, _) = rtsp_request(
-        &mut socket,
-        "SETUP",
-        &format!("{uri}/trackID=0"),
-        "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n",
-    )
-    .await;
-    assert!(status.starts_with("RTSP/1.0 200"));
+    expect_setup(&mut socket, &uri, 0, 200).await;
     assert_eq!(state.listeners.audio.load(Ordering::Acquire), 1);
     assert_eq!(state.listeners.video.load(Ordering::Acquire), 0);
     assert_eq!(state.active_streamers.load(Ordering::Acquire), 0);
-    assert!(
-        rtsp_request(&mut socket, "PLAY", &uri, "")
-            .await
-            .0
-            .starts_with("RTSP/1.0 200")
-    );
+    expect_rtsp(&mut socket, "PLAY", &uri, "", 200).await;
     let mut previous = None;
     for live in [false, true, false, true, false] {
         advance_stream_generation(&channel);
@@ -670,8 +785,7 @@ async fn audio_view_remains_audio_and_stays_connected_across_video_sessions() {
         channel.set_video_fmtp(live.then(|| Arc::from(TEST_VIDEO_FMTP)));
         wake_media_listeners(&channel);
         // Ensure the listener has entered the new generation before publishing test audio.
-        let (status, _) = rtsp_request(&mut socket, "OPTIONS", &uri, "").await;
-        assert!(status.starts_with("RTSP/1.0 200"));
+        expect_rtsp(&mut socket, "OPTIONS", &uri, "", 200).await;
         let feeder = tokio::spawn({
             let channel = channel.clone();
             async move {
@@ -705,12 +819,7 @@ async fn audio_view_remains_audio_and_stays_connected_across_video_sessions() {
         }
         feeder.abort();
     }
-    assert!(
-        rtsp_request(&mut socket, "TEARDOWN", &uri, "")
-            .await
-            .0
-            .starts_with("RTSP/1.0 200")
-    );
+    expect_rtsp(&mut socket, "TEARDOWN", &uri, "", 200).await;
     drop(socket);
     tokio::time::timeout(Duration::from_secs(5), async {
         while state.active_listeners.load(Ordering::Acquire) != 0 {
@@ -730,25 +839,10 @@ async fn bare_audio_view_ends_when_video_starts() {
     let (address, server) = test_rtsp_server(state.clone()).await;
     let uri = format!("rtsp://{address}/{key}");
     let mut socket = BufReader::new(tokio::net::TcpStream::connect(address).await.unwrap());
-    let (_, sdp) = rtsp_request(&mut socket, "DESCRIBE", &uri, "").await;
+    let sdp = expect_rtsp(&mut socket, "DESCRIBE", &uri, "", 200).await;
     assert!(!sdp.contains("m=video"));
-    assert!(
-        rtsp_request(
-            &mut socket,
-            "SETUP",
-            &format!("{uri}/trackID=0"),
-            "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n"
-        )
-        .await
-        .0
-        .starts_with("RTSP/1.0 200")
-    );
-    assert!(
-        rtsp_request(&mut socket, "PLAY", &uri, "")
-            .await
-            .0
-            .starts_with("RTSP/1.0 200")
-    );
+    expect_setup(&mut socket, &uri, 0, 200).await;
+    expect_rtsp(&mut socket, "PLAY", &uri, "", 200).await;
     let (channel, ()) = reserve_channel(&state, key, |channel| {
         advance_stream_generation(channel);
         channel
@@ -780,31 +874,15 @@ async fn video_play_rejects_a_recreated_channel_after_describe() {
     let uri = format!("rtsp://{address}/{key}");
     let mut socket = BufReader::new(tokio::net::TcpStream::connect(address).await.unwrap());
     assert!(
-        rtsp_request(&mut socket, "DESCRIBE", &uri, "")
+        expect_rtsp(&mut socket, "DESCRIBE", &uri, "", 200)
             .await
-            .1
             .contains("m=video")
     );
     cleanup_channel(&state, key, &old);
     let (current, ()) = reserve_channel(&state, key, make_video);
     assert!(!Arc::ptr_eq(&old, &current));
-    assert!(
-        rtsp_request(
-            &mut socket,
-            "SETUP",
-            &format!("{uri}/trackID=0"),
-            "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n"
-        )
-        .await
-        .0
-        .starts_with("RTSP/1.0 200")
-    );
-    assert!(
-        rtsp_request(&mut socket, "PLAY", &uri, "")
-            .await
-            .0
-            .starts_with("RTSP/1.0 455")
-    );
+    expect_setup(&mut socket, &uri, 0, 200).await;
+    expect_rtsp(&mut socket, "PLAY", &uri, "", 455).await;
     server.abort();
 }
 
@@ -827,9 +905,9 @@ async fn video_description_waits_for_real_configuration_and_playback_ends_on_dis
             channel.set_video_fmtp(Some(Arc::from(TEST_VIDEO_FMTP)));
         }
     });
-    let (status, sdp) = rtsp_request(&mut socket, "DESCRIBE", &uri, "").await;
+    let sdp = expect_rtsp(&mut socket, "DESCRIBE", &uri, "", 200).await;
     setter.await.unwrap();
-    assert!(status.starts_with("RTSP/1.0 200"));
+    assert!(sdp.contains("\r\ns=VRCast\r\n"));
     assert!(sdp.contains(TEST_VIDEO_FMTP));
     assert!(sdp.contains("a=range:npt=now-\r\n"));
     assert!(sdp.contains("a=control:*\r\n"));
@@ -841,31 +919,15 @@ async fn video_description_waits_for_real_configuration_and_playback_ends_on_dis
     assert!(sdp.contains("a=rtpmap:97 mpeg4-generic/48000/2\r\n"));
     assert!(sdp.contains("config=1190"));
     assert!(sdp.find("m=video").unwrap() < sdp.find("m=audio").unwrap());
-    for id in 0..2 {
-        assert!(
-            rtsp_request(
-                &mut socket,
-                "SETUP",
-                &format!("{uri}/trackID={id}"),
-                &format!(
-                    "Transport: RTP/AVP/TCP;unicast;interleaved={}-{}\r\n",
-                    id * 2,
-                    id * 2 + 1
-                )
-            )
-            .await
-            .0
-            .starts_with("RTSP/1.0 200")
-        );
-    }
+    expect_setup(&mut socket, &uri, 0, 200).await;
+    assert_eq!(channel.audio_tx.receiver_count(), 0);
+    assert_eq!(channel.video_tx.receiver_count(), 0);
+    expect_setup(&mut socket, &uri, 1, 200).await;
+    assert_eq!(channel.audio_tx.receiver_count(), 1);
     assert_eq!(state.listeners.video.load(Ordering::Acquire), 1);
     assert_eq!(state.listeners.audio.load(Ordering::Acquire), 0);
-    assert!(
-        rtsp_request(&mut socket, "PLAY", &uri, "")
-            .await
-            .0
-            .starts_with("RTSP/1.0 200")
-    );
+    expect_rtsp(&mut socket, "PLAY", &uri, "", 200).await;
+    assert_eq!(channel.video_tx.receiver_count(), 1);
     channel.mode.store(0, Ordering::Release);
     advance_stream_generation(&channel);
     wake_media_listeners(&channel);
@@ -881,17 +943,17 @@ async fn video_description_waits_for_real_configuration_and_playback_ends_on_dis
 
 fn test_config() -> Config {
     Config {
+        cluster: None,
         log_filter: "warn".to_owned(),
         server_name: "VRCast".to_owned(),
         server_description: "Test server".to_owned(),
-        official_public: false,
         redirect_url: HeaderValue::from_static("https://vrcast.net"),
         bind_addr: "127.0.0.1:8080".parse().unwrap(),
+        trust_loopback_proxy: false,
         rtsp_bind_addr: "127.0.0.1:8554".parse().unwrap(),
         rtsp_public_base: None,
         tls_cert_path: None,
         tls_key_path: None,
-        video_enabled: true,
         video_qualities: parse_video_qualities(DEFAULT_VIDEO_QUALITIES).unwrap(),
         max_h264_frame_bytes: H264_DEFAULT_MAX_ACCESS_UNIT_BYTES,
         video_ingest_burst_secs: DEFAULT_TOKEN_BUCKET_BURST_SECS,
@@ -901,9 +963,8 @@ fn test_config() -> Config {
         max_listeners_total: 1,
         max_listeners_per_stream: 1,
         max_listeners_per_ip: 16,
-        max_http_requests_per_ip: 120,
+        max_http_requests_per_ip_per_minute: 120,
         rtsp_handshake_timeout: Duration::from_secs(30),
-        http_rate_limit_window: Duration::from_secs(60),
         channel_buffer: 8,
         streamer_idle_timeout: Duration::from_secs(1),
         passwords: Vec::new(),
@@ -913,6 +974,12 @@ fn test_config() -> Config {
 
 fn test_state(config: Config) -> Arc<AppState> {
     Arc::new(AppState {
+        cluster: config
+            .cluster
+            .as_ref()
+            .map(cluster::Cluster::new)
+            .transpose()
+            .unwrap(),
         config,
         channels: StdRwLock::new(HashMap::new()),
         stream_blacklist: StdRwLock::new(HashSet::new()),
@@ -960,67 +1027,28 @@ fn stream_blacklist_parses_semicolons_whitespace_and_duplicates() {
 }
 
 #[test]
-fn replacing_blacklist_notifies_active_streamers() {
-    let state = test_state(test_config());
-    let key = "a85c0211c512828c4c52dc5716a79e3a";
-    let (channel, ()) = reserve_channel(&state, key, |channel| {
-        channel.streamer.store(true, Ordering::Release);
-    });
-
-    let changed = replace_stream_blacklist(&state, HashSet::from([key.to_owned()]));
-    assert_eq!(changed, Some((1, 1)));
-    assert!(state.stream_blacklist.read().unwrap().contains(key));
-    assert!(replace_stream_blacklist(&state, HashSet::from([key.to_owned()])).is_none());
-
-    channel.streamer.store(false, Ordering::Release);
-    cleanup_channel(&state, key, &channel);
-}
-
-#[test]
-fn removing_blacklisted_stream_releases_its_ips() {
-    let state = test_state(test_config());
-    let key = "a85c0211c512828c4c52dc5716a79e3a";
-    let ip: IpAddr = "203.0.113.42".parse().unwrap();
-    let other_ip: IpAddr = "2001:db8::1".parse().unwrap();
-    let entries = HashSet::from([key.to_owned()]);
-    replace_stream_blacklist(&state, entries.clone());
-
-    assert!(!streamer_ip_is_blocked(&state, ip));
-    assert!(block_streamer_ip_if_blacklisted(&state, key, ip));
-    assert!(block_streamer_ip_if_blacklisted(&state, key, other_ip));
-    assert!(block_streamer_ip_if_blacklisted(&state, key, ip));
-    assert!(replace_stream_blacklist(&state, entries.clone()).is_none());
-    assert!(streamer_ip_is_blocked(&state, ip));
-    assert!(streamer_ip_is_blocked(&state, other_ip));
-
-    replace_stream_blacklist(&state, HashSet::new());
-    assert!(!streamer_ip_is_blocked(&state, ip));
-    assert!(!streamer_ip_is_blocked(&state, other_ip));
-    assert!(!block_streamer_ip_if_blacklisted(&state, key, ip));
-    assert!(!streamer_ip_is_blocked(&state, ip));
-
-    replace_stream_blacklist(&state, entries);
-    assert!(!streamer_ip_is_blocked(&state, ip));
-    assert!(block_streamer_ip_if_blacklisted(&state, key, ip));
-    assert!(streamer_ip_is_blocked(&state, ip));
-}
-
-#[test]
 fn shared_ip_stays_blocked_until_all_its_stream_ids_are_removed() {
     let state = test_state(test_config());
     let first = "a85c0211c512828c4c52dc5716a79e3a";
     let second = "1dd5a1d78b07336b21496ccf7bf79b8a";
     let shared_ip: IpAddr = "203.0.113.42".parse().unwrap();
-    let first_only_ip: IpAddr = "203.0.113.43".parse().unwrap();
+    let first_only_ip: IpAddr = "2001:db8::1".parse().unwrap();
     replace_stream_blacklist(&state, HashSet::from([first.to_owned(), second.to_owned()]));
     assert!(block_streamer_ip_if_blacklisted(&state, first, shared_ip));
+    assert!(block_streamer_ip_if_blacklisted(&state, first, shared_ip));
     assert!(block_streamer_ip_if_blacklisted(&state, second, shared_ip));
+    assert_eq!(state.blocked_streamer_ips.read().unwrap().associations, 2);
     assert!(block_streamer_ip_if_blacklisted(
         &state,
         first,
         first_only_ip
     ));
 
+    // Re-reading the same file must not discard the IP associations.
+    assert!(
+        replace_stream_blacklist(&state, HashSet::from([first.to_owned(), second.to_owned()]))
+            .is_none()
+    );
     replace_stream_blacklist(&state, HashSet::from([second.to_owned()]));
     assert!(streamer_ip_is_blocked(&state, shared_ip));
     assert!(!streamer_ip_is_blocked(&state, first_only_ip));
@@ -1107,12 +1135,13 @@ async fn test_http_server(state: Arc<AppState>) -> (SocketAddr, tokio::task::Joi
 async fn test_stream_connect(
     address: SocketAddr,
     code: &str,
+    extra_headers: &str,
 ) -> (String, BufReader<tokio::net::TcpStream>) {
     let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
     let request = format!(
         "GET /stream?code={code} HTTP/1.1\r\nHost: {address}\r\n\
          Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
-         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{extra_headers}\r\n"
     );
     socket.write_all(request.as_bytes()).await.unwrap();
     let mut socket = BufReader::new(socket);
@@ -1143,19 +1172,18 @@ async fn rejected_ingest_remembers_each_blacklisted_id_for_the_same_ip() {
     );
     let (address, server) = test_http_server(state.clone()).await;
     for code in [&first, &second] {
-        let (status, _) = test_stream_connect(address, code).await;
+        let (status, _) = test_stream_connect(address, code, "").await;
         assert!(status.starts_with("HTTP/1.1 403"));
     }
     replace_stream_blacklist(&state, HashSet::from([hash_code(&second)]));
-    let (status, _) = test_stream_connect(address, &third).await;
+    let (status, _) = test_stream_connect(address, &third, "").await;
     assert!(status.starts_with("HTTP/1.1 403"));
     assert_eq!(state.active_streamers.load(Ordering::Acquire), 0);
     replace_stream_blacklist(&state, HashSet::new());
-    let (status, _) = test_stream_connect(address, &third).await;
+    let (status, _) = test_stream_connect(address, &third, "").await;
     assert!(status.starts_with("HTTP/1.1 101"));
 
     server.abort();
-    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]
@@ -1167,9 +1195,9 @@ async fn blacklist_reload_bans_active_streamer_without_kicking_other_streams_fro
     let first = "a".repeat(STREAM_CODE_BYTES);
     let second = "b".repeat(STREAM_CODE_BYTES);
     let (address, server) = test_http_server(state.clone()).await;
-    let (status, mut first_socket) = test_stream_connect(address, &first).await;
+    let (status, mut first_socket) = test_stream_connect(address, &first, "").await;
     assert!(status.starts_with("HTTP/1.1 101"));
-    let (status, mut second_socket) = test_stream_connect(address, &second).await;
+    let (status, mut second_socket) = test_stream_connect(address, &second, "").await;
     assert!(status.starts_with("HTTP/1.1 101"));
 
     start_test_stream(&mut first_socket, r#"{"mode":"audio"}"#).await;
@@ -1202,7 +1230,6 @@ async fn blacklist_reload_bans_active_streamer_without_kicking_other_streams_fro
     assert!(!streamer_ip_is_blocked(&state, address.ip()));
 
     server.abort();
-    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 #[test]
@@ -1229,19 +1256,6 @@ fn websocket_disconnect_noise_is_not_warning_worthy() {
 }
 
 #[tokio::test]
-async fn rtsp_parser_accepts_bounded_request_line() {
-    let input = b"OPTIONS rtspt://127.0.0.1/abc RTSP/1.0\r\nCSeq: 1\r\n\r\n";
-    let mut reader = BufReader::new(&input[..]);
-    let Some(RtspInput::Request(request)) = read_rtsp_input(&mut reader).await.unwrap() else {
-        panic!("expected RTSP request");
-    };
-    assert_eq!(request.method, "OPTIONS");
-    assert_eq!(request.uri, "rtspt://127.0.0.1/abc");
-    assert_eq!(request.header("cseq"), Some("1"));
-    assert!(read_rtsp_input(&mut reader).await.unwrap().is_none());
-}
-
-#[tokio::test]
 async fn rtsp_parser_consumes_interleaved_client_data_before_next_request() {
     let input = b"\r\n$\x01\x00\x04testOPTIONS rtspt://127.0.0.1/abc RTSP/1.0\r\nCSeq: 2\r\nContent-Length: 4\r\n\r\nbodyOPTIONS * RTSP/1.0\r\nCSeq: 3\r\n\r\n";
     let mut reader = BufReader::new(&input[..]);
@@ -1253,6 +1267,7 @@ async fn rtsp_parser_consumes_interleaved_client_data_before_next_request() {
         panic!("expected RTSP request");
     };
     assert_eq!(request.method, "OPTIONS");
+    assert_eq!(request.uri, "rtspt://127.0.0.1/abc");
     assert_eq!(request.header("cseq"), Some("2"));
     let Some(RtspInput::Request(request)) = read_rtsp_input(&mut reader).await.unwrap() else {
         panic!("expected the next request after the body");
@@ -1289,7 +1304,7 @@ async fn rtsp_parser_rejects_malformed_or_incomplete_messages() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rtsp_write_timeout_cancels_stalled_work_and_releases_resources() {
     assert_eq!(with_write_timeout(async { Ok(42) }).await.unwrap(), 42);
     assert_eq!(
@@ -1299,7 +1314,7 @@ async fn rtsp_write_timeout_cancels_stalled_work_and_releases_resources() {
             .to_string(),
         "write failed"
     );
-    let state = Arc::new(test_state(test_config()));
+    let state = test_state(test_config());
     let error = tokio::time::timeout(
         Duration::from_secs(12),
         with_write_timeout(async {
@@ -1387,7 +1402,7 @@ fn redirect_url_requires_absolute_http_url() {
 }
 
 #[test]
-fn media_rate_limiter_bounds_initial_burst() {
+fn token_bucket_bounds_bursts_and_refills_after_idle() {
     let now = Instant::now();
     let mut limiter = TokenBucket::new();
     assert!(limiter.allow_at(now, 2000, 1000, 2));
@@ -1397,27 +1412,13 @@ fn media_rate_limiter_bounds_initial_burst() {
     assert!(limiter.allow_at(later, 1000, 1000, 2));
     assert!(!limiter.allow_at(later, 1, 1000, 2));
 
+    let after_idle = later + Duration::from_secs(60);
+    assert!(limiter.allow_at(after_idle, 2000, 1000, 2));
+    assert!(!limiter.allow_at(after_idle, 1, 1000, 2));
+
     let mut larger_burst = TokenBucket::new();
     assert!(larger_burst.allow_at(now, 3000, 1000, 3));
     assert!(!larger_burst.allow_at(now, 1, 1000, 3));
-}
-
-#[test]
-fn rtsp_control_budget_refills_without_a_lifetime_limit() {
-    let mut limiter = TokenBucket::new();
-    let mut now = Instant::now();
-    let rate = RTSP_CONTROL_MESSAGES_PER_SECOND;
-    let burst = RTSP_CONTROL_BURST_SECS;
-    assert!(limiter.allow_at(now, 8, rate, burst));
-    for _ in 0..10_000 {
-        now += Duration::from_secs(60);
-        assert!(limiter.allow_at(now, 1, rate, burst));
-    }
-    assert!(limiter.allow_at(now, rate * burst - 1, rate, burst));
-    assert!(!limiter.allow_at(now, 1, rate, burst));
-    now += Duration::from_secs(1);
-    assert!(limiter.allow_at(now, rate, rate, burst));
-    assert!(!limiter.allow_at(now, 1, rate, burst));
 }
 
 #[test]
@@ -1440,30 +1441,21 @@ fn code_accepts_exact_length_printable_ascii_without_spaces() {
 }
 
 #[test]
-fn streamer_ip_limit_releases_when_guard_drops() {
+fn streamer_and_listener_ip_slots_are_independent_and_reusable() {
     let mut config = test_config();
     config.max_streamers_per_ip = 1;
-    let state = test_state(config);
-    let ip = "127.0.0.1".parse().unwrap();
-
-    let guard = try_acquire_streamer_ip(&state, ip).unwrap();
-    assert!(guard.is_some());
-    assert!(try_acquire_streamer_ip(&state, ip).is_err());
-    drop(guard);
-    assert!(try_acquire_streamer_ip(&state, ip).unwrap().is_some());
-}
-
-#[test]
-fn listener_ip_limit_releases_when_guard_drops() {
-    let mut config = test_config();
     config.max_listeners_per_ip = 1;
     let state = test_state(config);
     let ip = "127.0.0.1".parse().unwrap();
 
-    let guard = try_acquire_listener_ip(&state, ip).unwrap();
-    assert!(guard.is_some());
+    let streamer = try_acquire_streamer_ip(&state, ip).unwrap();
+    let listener = try_acquire_listener_ip(&state, ip).unwrap();
+    assert!(try_acquire_streamer_ip(&state, ip).is_err());
     assert!(try_acquire_listener_ip(&state, ip).is_err());
-    drop(guard);
+    drop(streamer);
+    assert!(try_acquire_streamer_ip(&state, ip).unwrap().is_some());
+    assert!(try_acquire_listener_ip(&state, ip).is_err());
+    drop(listener);
     assert!(try_acquire_listener_ip(&state, ip).unwrap().is_some());
 }
 
@@ -1528,17 +1520,14 @@ fn channel_reservation_cannot_race_cleanup() {
 fn websocket_message_limit_ignores_h264_size_when_video_is_disabled() {
     let mut config = test_config();
     config.max_h264_frame_bytes = 2 * 1024 * 1024;
-    config.video_enabled = false;
-
-    assert_eq!(
-        max_ws_message_bytes(&config),
-        AAC_MAX_ACCESS_UNIT_BYTES + MEDIA_FRAME_HEADER_BYTES
-    );
-
-    config.video_enabled = true;
     assert_eq!(
         max_ws_message_bytes(&config),
         config.max_h264_frame_bytes + MEDIA_FRAME_HEADER_BYTES
+    );
+    config.video_qualities.clear();
+    assert_eq!(
+        max_ws_message_bytes(&config),
+        AAC_MAX_ACCESS_UNIT_BYTES + MEDIA_FRAME_HEADER_BYTES
     );
 }
 
@@ -1623,38 +1612,33 @@ fn streamer_rejects_untyped_audio_frame() {
 }
 
 #[test]
-fn validator_rejects_adts_frame() {
-    let adts = [
-        0xff, 0xf1, 0x4c, 0x80, 0x01, 0x7f, 0xfc, 0x00, 0x00, 0x00, 0x00,
-    ];
-    assert_eq!(
-        validate_aac_access_unit(&adts),
-        Err("expected raw AAC access units, got ADTS")
-    );
-}
-
-#[test]
-fn validator_rejects_common_container_and_video_signatures() {
-    assert_eq!(
-        validate_aac_access_unit(b"OggSnot aac"),
-        Err("container formats are not accepted")
-    );
-    assert_eq!(
-        validate_aac_access_unit(&[0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f]),
-        Err("video codecs are not accepted")
-    );
-    assert_eq!(
-        validate_aac_access_unit(b"ID3not aac"),
-        Err("container formats are not accepted")
-    );
-}
-
-#[test]
-fn validator_rejects_oversized_access_unit() {
+fn aac_ingest_requires_raw_access_units_within_the_size_limit() {
+    for (bytes, reason) in [
+        (
+            &[0xff, 0xf1, 0x4c, 0x80, 1, 0x7f, 0xfc, 0, 0, 0, 0][..],
+            "expected raw AAC access units, got ADTS",
+        ),
+        (b"OggSnot aac", "container formats are not accepted"),
+        (b"ID3not aac", "container formats are not accepted"),
+        (
+            &[0, 0, 0, 1, 0x67, 0x42, 0, 0x1f],
+            "video codecs are not accepted",
+        ),
+    ] {
+        assert_eq!(validate_aac_access_unit(bytes), Err(reason), "{bytes:?}");
+    }
     assert_eq!(
         validate_aac_access_unit(&vec![0; AAC_MAX_ACCESS_UNIT_BYTES + 1]),
         Err("aac frame is too large")
     );
+}
+
+fn test_video_unit(bytes: &[u8], keyframe: bool) -> Result<H264AccessUnit, &'static str> {
+    H264AccessUnit::parse(
+        Bytes::copy_from_slice(bytes),
+        keyframe,
+        H264_DEFAULT_MAX_ACCESS_UNIT_BYTES,
+    )
 }
 
 #[test]
@@ -1662,8 +1646,7 @@ fn validator_accepts_standard_non_vcl_h264_nal_units() {
     for nal_type in 10..=12 {
         let access_unit = [0, 0, 0, 1, 0x65, 0x88, 0x84, 0, 0, 0, 1, nal_type, 0x80];
         assert!(
-            inspect_h264_access_unit(&access_unit, true, H264_DEFAULT_MAX_ACCESS_UNIT_BYTES)
-                .is_ok(),
+            test_video_unit(&access_unit, true).is_ok(),
             "NAL type {nal_type} should be accepted",
         );
     }
@@ -1675,17 +1658,15 @@ fn validator_accepts_h264_prefix_nal_units() {
         0, 0, 0, 1, 0x09, 0x30, 0, 0, 0, 1, 0x4e, 0x80, 0x80, 0x0f, 0x20, 0, 0, 0, 1, 0x41, 0x9a,
     ];
 
-    assert!(
-        inspect_h264_access_unit(&access_unit, false, H264_DEFAULT_MAX_ACCESS_UNIT_BYTES).is_ok()
-    );
+    assert!(test_video_unit(&access_unit, false).is_ok());
 }
 
 #[test]
 fn validator_still_rejects_unapproved_h264_extension_nal_units() {
     let access_unit = [0, 0, 0, 1, 0x65, 0x88, 0x84, 0, 0, 0, 1, 0x0d, 0x80];
     assert_eq!(
-        inspect_h264_access_unit(&access_unit, true, H264_DEFAULT_MAX_ACCESS_UNIT_BYTES),
-        Err("unsupported h264 nal unit")
+        test_video_unit(&access_unit, true).unwrap_err(),
+        "unsupported h264 nal unit"
     );
 }
 
@@ -1695,7 +1676,10 @@ fn h264_sdp_uses_in_band_sps_and_pps() {
         0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 1, 0x65,
         0x88, 0x84,
     ];
-    let fmtp = h264_sdp_fmtp(&access_unit).unwrap();
+    let fmtp = test_video_unit(&access_unit, true)
+        .unwrap()
+        .sdp_fmtp()
+        .unwrap();
 
     assert!(fmtp.contains("profile-level-id=42e01f"));
     assert!(fmtp.contains("sprop-parameter-sets=Z0LgHw==,aM48gA=="));
@@ -1710,7 +1694,6 @@ fn streamer_preserves_video_source_timestamp() {
     let StreamerMediaFrame::Video {
         access_unit,
         keyframe,
-        single_nal,
         source_timestamp,
     } = parse_streamer_media_frame(frame, &test_config()).unwrap()
     else {
@@ -1718,35 +1701,27 @@ fn streamer_preserves_video_source_timestamp() {
     };
 
     assert!(keyframe);
-    assert!(!single_nal);
+    assert_eq!(access_unit.nals().len(), 2);
     assert_eq!(source_timestamp, 0x1234_5678);
-    assert_eq!(access_unit[4] & 0x1f, 7);
+    assert_eq!(access_unit.nals().next().unwrap()[0] & 0x1f, 7);
 }
 
 #[test]
-fn streamer_marks_single_nal_video_frames() {
-    let frame = Bytes::from_static(&[0x02, 0, 0, 0, 1, 0, 0, 0, 1, 0x41, 0x9a]);
-
-    let StreamerMediaFrame::Video { single_nal, .. } =
-        parse_streamer_media_frame(frame, &test_config()).unwrap()
-    else {
-        panic!("expected video frame");
-    };
-
-    assert!(single_nal);
-}
-
-#[test]
-fn streamer_does_not_fast_path_a_trailing_h264_start_code() {
-    let frame = Bytes::from_static(&[0x02, 0, 0, 0, 1, 0, 0, 0, 1, 0x41, 0x9a, 0, 0, 0, 1]);
-
-    let StreamerMediaFrame::Video { single_nal, .. } =
-        parse_streamer_media_frame(frame, &test_config()).unwrap()
-    else {
-        panic!("expected video frame");
-    };
-
-    assert!(!single_nal);
+fn annex_b_index_skips_empty_units_and_bounds_per_frame_metadata() {
+    let frame = test_video_unit(&[0, 0, 1, 0, 0, 0, 1, 0x41, 0x9a, 0, 0, 1], false).unwrap();
+    assert_eq!(frame.nals().collect::<Vec<_>>(), [&[0x41, 0x9a]]);
+    let nals = [0, 0, 1, 0x41, 0x88].repeat(H264_MAX_NAL_UNITS + 1);
+    assert_eq!(
+        test_video_unit(&nals[..nals.len() - 5], false)
+            .unwrap()
+            .nals()
+            .len(),
+        H264_MAX_NAL_UNITS
+    );
+    assert_eq!(
+        test_video_unit(&nals, false).unwrap_err(),
+        "too many h264 nal units"
+    );
 }
 
 #[test]
@@ -1816,7 +1791,7 @@ fn media_timestamps_normalize_native_clock_rates_and_wrap() {
 #[test]
 fn streamer_rejects_video_frames_when_video_is_disabled() {
     let mut config = test_config();
-    config.video_enabled = false;
+    config.video_qualities.clear();
     let frame = Bytes::from_static(&[
         0x01, 0, 0, 0, 0, 0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 1, 0x65, 0x88, 0x84,
     ]);
@@ -1831,8 +1806,8 @@ fn streamer_rejects_video_frames_when_video_is_disabled() {
 fn validator_rejects_h264_keyframe_without_idr() {
     let access_unit = [0, 0, 0, 1, 0x41, 0x9a, 0x22];
     assert_eq!(
-        inspect_h264_access_unit(&access_unit, true, H264_DEFAULT_MAX_ACCESS_UNIT_BYTES),
-        Err("h264 keyframe has no idr slice")
+        test_video_unit(&access_unit, true).unwrap_err(),
+        "h264 keyframe has no idr slice"
     );
 }
 
@@ -1943,7 +1918,9 @@ async fn batched_h264_keeps_rtp_packet_boundaries() {
     let mut access_unit = vec![0, 0, 0, 1, 0x65];
     access_unit.resize(4 + 1 + RTP_MAX_PAYLOAD_BYTES * 3, 0x55);
     let nal_payload_bytes = access_unit.len() - 5;
-    let expected_packets = nal_payload_bytes.div_ceil(RTP_MAX_PAYLOAD_BYTES - 2);
+    access_unit.extend_from_slice(&[0, 0, 1, 0x0c, 0x80]);
+    let expected_packets = nal_payload_bytes.div_ceil(RTP_MAX_PAYLOAD_BYTES - 2) + 1;
+    let access_unit = test_video_unit(&access_unit, true).unwrap();
     let mut rtp = RtpState {
         sequence: 10,
         timestamp: 90_000,
@@ -1951,7 +1928,7 @@ async fn batched_h264_keeps_rtp_packet_boundaries() {
     };
     let mut sender = RtpPacketWriter::new(2, 4 + 12 + RTP_MAX_PAYLOAD_BYTES);
     sender
-        .send_h264_access_unit(&writer, &access_unit, true, &mut rtp)
+        .send_h264_access_unit(&writer, &access_unit, &mut rtp)
         .await
         .unwrap();
     drop(sender);
@@ -1978,6 +1955,9 @@ async fn batched_h264_keeps_rtp_packet_boundaries() {
         );
         packets += 1;
         assert_eq!(packet[1] & 0x80 != 0, packets == expected_packets);
+        if packets == expected_packets {
+            assert_eq!(&packet[12..], &[0x0c, 0x80]);
+        }
         offset += 4 + packet_len;
     }
 
@@ -1999,8 +1979,10 @@ async fn cancelling_a_media_write_closes_the_writer_before_other_writes() {
     let mut rtp = RtpState::default();
     let mut access_unit = vec![0x61; H264_HARD_MAX_ACCESS_UNIT_BYTES];
     access_unit[..4].copy_from_slice(&[0, 0, 0, 1]);
+    let access_unit =
+        H264AccessUnit::parse(access_unit.into(), false, H264_HARD_MAX_ACCESS_UNIT_BYTES).unwrap();
     {
-        let send = packet_writer.send_h264_access_unit(&writer, &access_unit, true, &mut rtp);
+        let send = packet_writer.send_h264_access_unit(&writer, &access_unit, &mut rtp);
         tokio::pin!(send);
         // Stop while the large write waits for socket readiness or a cooperative yield.
         let poll = std::future::poll_fn(|cx| {
@@ -2013,7 +1995,7 @@ async fn cancelling_a_media_write_closes_the_writer_before_other_writes() {
     assert!(writer.lock().await.is_none());
     assert!(
         packet_writer
-            .send_h264_access_unit(&writer, &[0, 0, 0, 1, 0x61], true, &mut rtp)
+            .send_h264_access_unit(&writer, &access_unit, &mut rtp)
             .await
             .is_err()
     );

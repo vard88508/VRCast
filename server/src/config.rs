@@ -60,17 +60,17 @@ impl Serialize for VideoQuality {
 
 #[derive(Clone)]
 pub(super) struct Config {
+    pub cluster: Option<super::cluster::Settings>,
     pub server_name: String,
     pub log_filter: String,
     pub server_description: String,
-    pub official_public: bool,
     pub redirect_url: HeaderValue,
     pub bind_addr: SocketAddr,
+    pub trust_loopback_proxy: bool,
     pub rtsp_bind_addr: SocketAddr,
     pub rtsp_public_base: Option<String>,
     pub tls_cert_path: Option<String>,
     pub tls_key_path: Option<String>,
-    pub video_enabled: bool,
     pub video_qualities: Vec<VideoQuality>,
     pub max_h264_frame_bytes: usize,
     pub video_ingest_burst_secs: usize,
@@ -80,9 +80,8 @@ pub(super) struct Config {
     pub max_listeners_total: usize,
     pub max_listeners_per_stream: usize,
     pub max_listeners_per_ip: usize,
-    pub max_http_requests_per_ip: usize,
+    pub max_http_requests_per_ip_per_minute: usize,
     pub rtsp_handshake_timeout: Duration,
-    pub http_rate_limit_window: Duration,
     pub channel_buffer: usize,
     pub streamer_idle_timeout: Duration,
     pub passwords: Vec<String>,
@@ -90,6 +89,10 @@ pub(super) struct Config {
 }
 
 impl Config {
+    pub fn video_enabled(&self) -> bool {
+        !self.video_qualities.is_empty()
+    }
+
     pub fn load() -> ConfigResult<Self> {
         let environment = env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)));
@@ -112,24 +115,47 @@ impl Config {
         if tls_cert_path.is_some() != tls_key_path.is_some() {
             return Err("TLS_CERT_PATH and TLS_KEY_PATH must be set together".into());
         }
+        let bind_addr: SocketAddr = values.get("BIND_ADDR", "0.0.0.0:443").parse()?;
+        let trust_loopback_proxy = values.boolean("TRUST_LOOPBACK_PROXY", false);
+        if trust_loopback_proxy && !bind_addr.ip().is_loopback() {
+            return Err("TRUST_LOOPBACK_PROXY requires a loopback BIND_ADDR".into());
+        }
 
         Ok(Self {
+            cluster: match values
+                .get("CLUSTER_MODE", "false")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "false" | "0" | "off" | "no" => None,
+                "true" | "1" | "on" | "yes" => Some(super::cluster::Settings::parse(
+                    values.get("CLUSTER_BIND_ADDR", ""),
+                    values.get("CLUSTER_PEERS", ""),
+                    directory.join(values.get("CLUSTER_CA_PATH", "cluster/ca.pem")),
+                    directory.join(values.get("CLUSTER_CERT_PATH", "cluster/node.pem")),
+                    directory.join(values.get("CLUSTER_KEY_PATH", "cluster/node.key")),
+                )?),
+                _ => return Err("invalid CLUSTER_MODE (expected true or false)".into()),
+            },
             server_name: values.get("SERVER_NAME", "Self-Hosted Instance").to_owned(),
             log_filter: values.get("RUST_LOG", "warn").to_owned(),
             server_description: values.get("SERVER_DESCRIPTION", "").to_owned(),
-            official_public: values.boolean("OFFICIAL_PUBLIC", false),
             redirect_url: parse_redirect_url(
                 values.get("ROOT_REDIRECT_URL", "https://vrcast.net"),
             )?,
-            bind_addr: values.get("BIND_ADDR", "0.0.0.0:443").parse()?,
+            bind_addr,
+            trust_loopback_proxy,
             rtsp_bind_addr: values.get("RTSP_BIND_ADDR", "0.0.0.0:554").parse()?,
             rtsp_public_base: normalize_public_base(values.get("RTSP_PUBLIC_BASE", ""), "rtspt://"),
             tls_cert_path,
             tls_key_path,
-            video_enabled: values.boolean("VIDEO", true),
-            video_qualities: parse_video_qualities(
-                values.get("AVAILABLE_VIDEO_QUALITY", DEFAULT_VIDEO_QUALITIES),
-            )?,
+            video_qualities: if values.boolean("VIDEO", true) {
+                parse_video_qualities(
+                    values.get("AVAILABLE_VIDEO_QUALITY", DEFAULT_VIDEO_QUALITIES),
+                )?
+            } else {
+                Vec::new()
+            },
             max_h264_frame_bytes: values.bounded_usize(
                 "MAX_H264_FRAME_BYTES",
                 H264_DEFAULT_MAX_ACCESS_UNIT_BYTES,
@@ -146,12 +172,10 @@ impl Config {
             max_listeners_total: values.number("MAX_LISTENERS_TOTAL", 0),
             max_listeners_per_stream: values.number("MAX_LISTENERS_PER_STREAM", 105),
             max_listeners_per_ip: values.number("MAX_LISTENERS_PER_IP", 6),
-            max_http_requests_per_ip: values.number("MAX_HTTP_REQUESTS_PER_IP", 60),
+            max_http_requests_per_ip_per_minute: values
+                .number("MAX_HTTP_REQUESTS_PER_IP_PER_MINUTE", 60),
             rtsp_handshake_timeout: Duration::from_secs(
                 values.number("RTSP_HANDSHAKE_TIMEOUT_SECS", 30).max(1),
-            ),
-            http_rate_limit_window: Duration::from_secs(
-                values.number("HTTP_RATE_LIMIT_WINDOW_SECS", 60).max(1),
             ),
             channel_buffer: values.number("CHANNEL_BUFFER", 128usize).max(1),
             streamer_idle_timeout: Duration::from_secs(

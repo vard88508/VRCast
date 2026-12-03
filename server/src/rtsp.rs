@@ -19,7 +19,7 @@ use tracing::{debug, info, trace, warn};
 use super::limits::{
     ConnectionGuard, ListenerIpGuard, TokenBucket, try_acquire_connection, try_acquire_listener_ip,
 };
-use super::media::{AudioMessage, VideoMessage, find_h264_start_code, start_h264_payload};
+use super::media::{AudioMessage, H264AccessUnit, VideoMessage};
 use super::{
     AAC_AUDIO_SPECIFIC_CONFIG, AAC_CHANNELS, AAC_FRAME_DURATION, AAC_SAMPLE_RATE,
     AAC_SAMPLES_PER_FRAME, AAC_SILENCE_ACCESS_UNIT, AppState, Channel, H264_CLOCK_RATE,
@@ -61,7 +61,8 @@ pub(crate) async fn rtsp_server(state: Arc<AppState>, listener: TcpListener) {
     loop {
         match listener.accept().await {
             Ok((stream, addr)) => {
-                let listener_ip_guard = match try_acquire_listener_ip(&state, addr.ip()) {
+                let ip = addr.ip().to_canonical();
+                let listener_ip_guard = match try_acquire_listener_ip(&state, ip) {
                     Ok(guard) => guard,
                     Err(_) => continue,
                 };
@@ -70,8 +71,16 @@ pub(crate) async fn rtsp_server(state: Arc<AppState>, listener: TcpListener) {
                     Err(_) => continue,
                 };
                 let state = state.clone();
-                let peer = peer_id(&state, addr.ip());
+                let peer = peer_id(&state, ip);
                 tokio::spawn(async move {
+                    let _cluster_socket = if let Some(c) = &state.cluster {
+                        match c.reserve(&state, super::cluster::Claim::Socket(ip)).await {
+                            Ok(lease) => Some(lease),
+                            Err(_) => return,
+                        }
+                    } else {
+                        None
+                    };
                     if let Err(error) = handle_rtsp_client(
                         stream,
                         &peer,
@@ -266,13 +275,34 @@ async fn handle_rtsp_request(
                 } else {
                     StreamMode::Audio
                 };
-                match subscribe_listener(state, key, mode) {
-                    Ok(subscription) => {
-                        session.audio_rx = Some(subscription.audio_rx);
-                        if session.video_advertised {
-                            session.video_rx = Some(subscription.video_rx);
+                let lease = if let Some(c) = &state.cluster {
+                    match c
+                        .reserve(state, super::cluster::Claim::Viewer(Arc::from(key), mode))
+                        .await
+                    {
+                        Ok(lease) => Some(lease),
+                        Err(_) => {
+                            write_rtsp_response(
+                                writer,
+                                "453 Not Enough Bandwidth",
+                                cseq,
+                                &[],
+                                None,
+                            )
+                            .await?;
+                            return Ok(false);
                         }
-                        session.guard = Some(subscription.guard);
+                    }
+                } else {
+                    None
+                };
+                match reserve_listener(state, key, mode) {
+                    Ok(guard) => {
+                        session.guard = Some(guard);
+                        session.cluster_view = lease;
+                        if let Some(c) = &state.cluster {
+                            c.refresh(state, key);
+                        }
                     }
                     Err(status) => {
                         write_rtsp_response(writer, status, cseq, &[], None).await?;
@@ -293,6 +323,10 @@ async fn handle_rtsp_request(
             );
             let (track_name, ssrc) = match track {
                 RtspTrack::Audio => {
+                    if !session.audio_setup {
+                        let guard = session.guard.as_ref().expect("SETUP reserves a listener");
+                        session.audio_rx = Some(guard.channel.audio_tx.subscribe());
+                    }
                     session.audio_setup = true;
                     session.audio_channel = rtp_channel;
                     ("audio", RTP_AUDIO_SSRC)
@@ -380,11 +414,6 @@ async fn handle_rtsp_request(
                 None
             };
             let video = if start_media && session.video_setup {
-                let Some(setup_rx) = session.video_rx.take() else {
-                    write_rtsp_response(writer, "454 Session Not Found", cseq, &[], None).await?;
-                    return Ok(false);
-                };
-                drop(setup_rx);
                 // Start at the live edge; VideoRtpTrack waits for the next keyframe.
                 Some(RtspVideoTrackStart {
                     rx: stream.video_tx.subscribe(),
@@ -454,11 +483,11 @@ async fn handle_rtsp_request(
     Ok(false)
 }
 
-fn subscribe_listener(
+fn reserve_listener(
     state: &Arc<AppState>,
     key: &str,
     mode: StreamMode,
-) -> Result<ListenerSubscription, &'static str> {
+) -> Result<ListenerGuard, &'static str> {
     if state
         .active_listeners
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -485,26 +514,13 @@ fn subscribe_listener(
         return Err("453 Not Enough Bandwidth");
     }
 
-    let audio_rx = channel.audio_tx.subscribe();
-    let video_rx = channel.video_tx.subscribe();
-    let guard = ListenerGuard {
+    state.listeners.counter(mode).fetch_add(1, Ordering::AcqRel);
+    Ok(ListenerGuard {
         state: state.clone(),
         key: key.to_owned(),
         channel,
         mode,
-    };
-    state.listeners.counter(mode).fetch_add(1, Ordering::AcqRel);
-    Ok(ListenerSubscription {
-        audio_rx,
-        video_rx,
-        guard,
     })
-}
-
-struct ListenerSubscription {
-    pub(crate) audio_rx: broadcast::Receiver<AudioMessage>,
-    pub(crate) video_rx: broadcast::Receiver<VideoMessage>,
-    pub(crate) guard: ListenerGuard,
 }
 
 struct RtspAudioTrackStart {
@@ -779,12 +795,7 @@ impl VideoRtpTrack {
                     )
                     .await?;
                 self.sender
-                    .send_h264_access_unit(
-                        context.writer,
-                        &frame.access_unit,
-                        frame.single_nal,
-                        &mut self.rtp,
-                    )
+                    .send_h264_access_unit(context.writer, &frame.access_unit, &mut self.rtp)
                     .await?;
                 self.rtcp.record(media_time);
                 self.packets += 1;
@@ -1282,42 +1293,15 @@ impl RtpPacketWriter {
     pub(crate) async fn send_h264_access_unit(
         &mut self,
         writer: &SharedRtspWriter,
-        access_unit: &[u8],
-        single_nal: bool,
+        access_unit: &H264AccessUnit,
         rtp: &mut RtpState,
     ) -> RtspResult<()> {
-        let mut nal_start = start_h264_payload(access_unit)?;
         let mut slot = writer.lock().await;
         let mut socket = slot.take().ok_or("rtsp writer is closed")?;
-        let batch_limit = RTP_TCP_WRITE_BATCH_BYTES;
         self.packet.clear();
-        if single_nal {
-            self.send_h264_nal(
-                &mut socket,
-                &access_unit[nal_start..],
-                true,
-                batch_limit,
-                rtp,
-            )
-            .await?;
-        } else {
-            let mut pending = None;
-            loop {
-                let next = find_h264_start_code(access_unit, nal_start);
-                let nal_end = next.map_or(access_unit.len(), |(index, _)| index);
-                if nal_end > nal_start
-                    && let Some(nal) = pending.replace(&access_unit[nal_start..nal_end])
-                {
-                    self.send_h264_nal(&mut socket, nal, false, batch_limit, rtp)
-                        .await?;
-                }
-                let Some((start, len)) = next else {
-                    break;
-                };
-                nal_start = start + len;
-            }
-            let nal = pending.ok_or("h264 access unit has no nal units")?;
-            self.send_h264_nal(&mut socket, nal, true, batch_limit, rtp)
+        let mut nals = access_unit.nals();
+        while let Some(nal) = nals.next() {
+            self.send_h264_nal(&mut socket, nal, nals.len() == 0, rtp)
                 .await?;
         }
         self.flush_h264_packets(&mut socket).await?;
@@ -1330,12 +1314,10 @@ impl RtpPacketWriter {
         writer: &mut OwnedWriteHalf,
         nal: &[u8],
         marker_on_last_packet: bool,
-        batch_limit: usize,
         rtp: &mut RtpState,
     ) -> RtspResult<()> {
         if nal.len() <= RTP_MAX_PAYLOAD_BYTES {
-            self.flush_h264_batch_if_full(writer, nal.len(), batch_limit)
-                .await?;
+            self.flush_h264_batch_if_full(writer, nal.len()).await?;
             self.push_rtp_interleaved_header(
                 nal.len(),
                 RTP_VIDEO_PAYLOAD_TYPE,
@@ -1367,7 +1349,7 @@ impl RtpPacketWriter {
                 fu_header |= 0x40;
             }
 
-            self.flush_h264_batch_if_full(writer, 2 + end - offset, batch_limit)
+            self.flush_h264_batch_if_full(writer, 2 + end - offset)
                 .await?;
             self.push_rtp_interleaved_header(
                 2 + end - offset,
@@ -1391,9 +1373,10 @@ impl RtpPacketWriter {
         &mut self,
         writer: &mut OwnedWriteHalf,
         payload_len: usize,
-        batch_limit: usize,
     ) -> RtspResult<()> {
-        if !self.packet.is_empty() && self.packet.len() + 4 + 12 + payload_len > batch_limit {
+        if !self.packet.is_empty()
+            && self.packet.len() + 4 + 12 + payload_len > RTP_TCP_WRITE_BATCH_BYTES
+        {
             self.flush_h264_packets(writer).await?;
         }
         Ok(())
@@ -1508,7 +1491,7 @@ pub(crate) fn rtsp_sdp(video_fmtp: Option<&str>) -> String {
         sdp,
         "v=0\r\n\
          o=- 0 0 IN IP4 127.0.0.1\r\n\
-         s= \r\n\
+         s=VRCast\r\n\
          c=IN IP4 0.0.0.0\r\n\
          t=0 0\r\n\
          a=range:npt=now-\r\n\
@@ -1672,6 +1655,11 @@ async fn video_description(
     key: &str,
     audio_only: bool,
 ) -> Result<(Option<Arc<str>>, usize), ()> {
+    if let Some(c) = &state.cluster
+        && let Some(description) = c.description(key, audio_only).await?
+    {
+        return Ok(description);
+    }
     let channel = state
         .channels
         .read()
@@ -1708,10 +1696,10 @@ async fn video_description(
 
 #[derive(Default)]
 pub(crate) struct RtspSession {
+    pub(crate) cluster_view: Option<super::cluster::Lease>,
     pub(crate) id: Option<String>,
     pub(crate) key: Option<String>,
     pub(crate) audio_rx: Option<broadcast::Receiver<AudioMessage>>,
-    pub(crate) video_rx: Option<broadcast::Receiver<VideoMessage>>,
     pub(crate) _listener_ip_guard: Option<ListenerIpGuard>,
     pub(crate) guard: Option<ListenerGuard>,
     pub(crate) media_rtp_task: MediaTaskGuard,

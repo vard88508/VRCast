@@ -8,7 +8,6 @@ let expectedAacConfigHex = "1190";
 let nativeEncoder = null;
 let nativeS16Scratch = null;
 
-let modulePromise = null;
 let module = null;
 let ctx = 0;
 let frameSize = 0;
@@ -22,7 +21,6 @@ let sendFrameFn = null;
 let receivePacketFn = null;
 let getEncodedDataFn = null;
 let getEncodedPtsFn = null;
-let closeEncoderFn = null;
 
 function errorText(error) {
   if (!error) return "unknown error";
@@ -100,6 +98,7 @@ async function probeNativeAacEncoder(config) {
 
   try {
     encoder.configure(config);
+    const silence = new Int16Array(1024 * channels);
     for (let i = 0; i < 20 && !firstPacket && !encoderError; i++) {
       const audioData = new AudioData({
         format: "s16",
@@ -107,10 +106,13 @@ async function probeNativeAacEncoder(config) {
         numberOfFrames: 1024,
         numberOfChannels: channels,
         timestamp: Math.round((i * 1024 * 1000000) / sampleRate),
-        data: new Int16Array(1024 * channels).buffer,
+        data: silence,
       });
-      encoder.encode(audioData);
-      audioData.close();
+      try {
+        encoder.encode(audioData);
+      } finally {
+        audioData.close();
+      }
     }
     await Promise.race([probeDone, new Promise((resolve) => setTimeout(resolve, 1500))]);
   } finally {
@@ -178,7 +180,7 @@ async function initNative() {
       try {
         validatePacket(packet, configHex, MEDIA_FRAME_HEADER_BYTES);
       } catch (error) {
-        self.postMessage({ type: "error", message: errorText(error) });
+        postError(error);
         return;
       }
 
@@ -194,7 +196,7 @@ async function initNative() {
       );
     },
     error(error) {
-      if (mode === "native") self.postMessage({ type: "error", message: errorText(error) });
+      if (mode === "native") postError(error);
     },
   });
 
@@ -219,23 +221,16 @@ function encodeNative(pcm, timestampSamples) {
     timestamp: Math.round((timestampSamples * 1000000) / sampleRate),
     data: float32ToS16View(pcm),
   });
-  nativeEncoder.encode(audioData);
-  audioData.close();
-}
-
-function closeNative() {
-  if (!nativeEncoder) return;
   try {
-    nativeEncoder.close();
-  } catch (_) {}
-  nativeEncoder = null;
-  nativeS16Scratch = null;
+    nativeEncoder.encode(audioData);
+  } finally {
+    audioData.close();
+  }
 }
 
-async function ensureModule() {
-  if (module) return module;
-  if (!modulePromise) modulePromise = import("./vendor/mediabunny-aac.js").then((mod) => mod.default());
-  module = await modulePromise;
+async function loadWasmModule() {
+  const { default: createModule } = await import("./vendor/mediabunny-aac.js");
+  module = await createModule();
   initEncoderFn = module.cwrap("init_encoder", "number", ["number", "number", "number"]);
   getEncoderFrameSizeFn = module.cwrap("get_encoder_frame_size", "number", ["number"]);
   getEncoderExtradataFn = module.cwrap("get_encoder_extradata", "number", ["number"]);
@@ -245,8 +240,6 @@ async function ensureModule() {
   receivePacketFn = module.cwrap("receive_packet", "number", ["number"]);
   getEncodedDataFn = module.cwrap("get_encoded_data", "number", ["number"]);
   getEncodedPtsFn = module.cwrap("get_encoded_pts", "number", ["number"]);
-  closeEncoderFn = module.cwrap("close_encoder", null, ["number"]);
-  return module;
 }
 
 function drainWasmPackets() {
@@ -271,7 +264,7 @@ function drainWasmPackets() {
 }
 
 async function initWasm() {
-  await ensureModule();
+  await loadWasmModule();
   ctx = initEncoderFn(channels, sampleRate, bitrate);
   if (ctx === 0) throw new Error("Failed to initialize AAC encoder.");
 
@@ -317,22 +310,8 @@ function encodeWasm(pcm, timestampSamples) {
   }
 }
 
-function closeWasm() {
-  if (!ctx || !closeEncoderFn) return;
-  closeEncoderFn(ctx);
-  ctx = 0;
-  frameSize = 0;
-  inputBytesPerFrame = 0;
-}
-
-function close() {
-  mode = "";
-  closeNative();
-  closeWasm();
-}
-
+// Each encoder owns one worker. Terminating it releases the codec and WASM heap.
 async function init(message) {
-  close();
   sampleRate = message.sampleRate;
   channels = message.channels;
   bitrate = message.bitrate;
@@ -350,20 +329,19 @@ function encode(pcm, timestampSamples) {
   else throw new Error("AAC encoder is not initialized.");
 }
 
-self.onmessage = (event) => {
-  const message = event.data;
-  Promise.resolve()
-    .then(async () => {
-      if (message.type === "init") await init(message);
-      else if (message.type === "encode") {
-        encode(message.pcm, Number(message.timestampSamples));
-        self.postMessage({
-          type: "consumed",
-          queue: mode === "native" && nativeEncoder ? nativeEncoder.encodeQueueSize : 0,
-        });
-      } else if (message.type === "close") close();
-    })
-    .catch((error) => {
-      self.postMessage({ type: "error", message: errorText(error) });
-    });
+function postError(error) {
+  self.postMessage({ type: "error", message: errorText(error) });
+}
+
+self.onmessage = ({ data }) => {
+  if (data.type === "init") {
+    void init(data).catch(postError);
+  } else if (data.type === "encode") {
+    try {
+      encode(data.pcm, data.timestampSamples);
+      self.postMessage({ type: "consumed", queue: nativeEncoder?.encodeQueueSize || 0 });
+    } catch (error) {
+      postError(error);
+    }
+  }
 };

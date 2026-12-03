@@ -8,7 +8,8 @@ const AUDIO_CLOCK_KEYFRAME_GAP_MS = 1000;
 const BITRATE_HEADROOM = 0.85;
 const MIN_QUANTIZER = 18;
 const MAX_QUANTIZER = 51;
-const INITIAL_QUANTIZER = 24;
+const INITIAL_QUANTIZER = 28;
+const KEYFRAME_RETRY_US = 250000;
 const QUANTIZER_RECOVERY_STEP = 2;
 const QUANTIZER_BLOCK_MS = 15000;
 const QUANTIZER_HISTORY_SIZE = 64;
@@ -58,21 +59,20 @@ class VideoRateControl {
     this.adjustments++;
   }
 
-  record(bytes, now, timestamp) {
+  blockFrame(timestamp, step, now) {
     const slot = this.frameTimestamps.indexOf(timestamp);
     const frameQuantizer = slot < 0 ? this.quantizer : this.frameQuantizers[slot];
-    if (slot >= 0) this.frameTimestamps[slot] = -1;
-    this.blockedMinimum(now);
+    this.minQuantizer = Math.max(this.blockedMinimum(now), Math.min(MAX_QUANTIZER, frameQuantizer + step));
+    this.blockedUntil = now + QUANTIZER_BLOCK_MS;
+    this.setQuantizer(this.quantizer, now);
+  }
+
+  record(bytes, now, timestamp) {
     const elapsed = Math.max(0, now - this.updatedAt) / 1000;
     this.updatedAt = now;
     this.available = Math.min(this.capacity, this.available + elapsed * this.budget) - bytes * 8;
     if (this.available < 0) {
-      // Block the overflowing frame's QP, not untested levels or a newer in-flight QP.
-      // Missing metadata falls back to blocking the current QP.
-      const nextMinimum = frameQuantizer + 1;
-      this.minQuantizer = Math.max(this.minQuantizer, Math.min(MAX_QUANTIZER, nextMinimum));
-      this.blockedUntil = now + QUANTIZER_BLOCK_MS;
-      this.setQuantizer(Math.max(this.quantizer, this.minQuantizer), now);
+      this.blockFrame(timestamp, 1, now);
       this.available = 0;
     }
   }
@@ -114,6 +114,10 @@ let width = 1280;
 let height = 720;
 let fps = 30;
 let bitrateLimit = 2000000;
+let maxFrameBytes;
+let oversizedFrames = 0;
+// Null while synchronized; otherwise the earliest media timestamp for a recovery IDR.
+let retryKeyframeAtUs = null;
 const rateControl = new VideoRateControl();
 let keyframeInterval = 30;
 let framePeriodUs = 33333;
@@ -195,10 +199,21 @@ function avcDescriptionToAnnexB(description) {
 }
 
 function sendVideoPacket(chunk, header) {
-  const headerLength = chunk.type === "key" && header ? header.byteLength : 0;
-  const packet = new Uint8Array(chunk.byteLength + headerLength + VIDEO_FRAME_HEADER_BYTES);
+  const key = chunk.type === "key";
+  if (retryKeyframeAtUs !== null && !key) return; // May already have been in the encoder queue.
+  const headerLength = key && header ? header.byteLength : 0;
+  const bytes = chunk.byteLength + headerLength;
+  if (bytes > maxFrameBytes) {
+    oversizedFrames++;
+    const step = Math.max(2, Math.ceil(6 * Math.log2(bytes / maxFrameBytes)));
+    rateControl.blockFrame(chunk.timestamp, step, performance.now());
+    retryKeyframeAtUs ??= 0;
+    return;
+  }
+  retryKeyframeAtUs = null;
+  const packet = new Uint8Array(bytes + VIDEO_FRAME_HEADER_BYTES);
   const rtpTimestamp = Math.round((chunk.timestamp * H264_CLOCK_RATE) / 1000000) >>> 0;
-  packet[0] = chunk.type === "key" ? 0x01 : 0x02;
+  packet[0] = key ? 0x01 : 0x02;
   packet[1] = rtpTimestamp >>> 24;
   packet[2] = rtpTimestamp >>> 16;
   packet[3] = rtpTimestamp >>> 8;
@@ -289,7 +304,7 @@ function createOutputFrame(source, showPlaceholder, timestamp, duration) {
     drawFrame(source);
     outputPath = "normalized";
   } else if (showPlaceholder) {
-    drawPlaceholder();
+    if (outputPath !== "placeholder") drawPlaceholder();
     outputPath = "placeholder";
   } else {
     outputPath = "normalized";
@@ -307,10 +322,13 @@ function submitFrame(source, showPlaceholder, timestamp, duration, repeated = fa
   const frame = createOutputFrame(source, showPlaceholder, timestamp, duration);
   try {
     const keyFrame =
-      forceNextKeyframe || timestamp - lastKeyframeTimestampUs >= keyframeInterval * framePeriodUs;
+      retryKeyframeAtUs !== null ||
+      forceNextKeyframe ||
+      timestamp - lastKeyframeTimestampUs >= keyframeInterval * framePeriodUs;
     encoder.encode(frame, { keyFrame, avc: { quantizer: rateControl.submit(timestamp) } });
     forceNextKeyframe = false;
     if (keyFrame) lastKeyframeTimestampUs = timestamp;
+    if (retryKeyframeAtUs !== null) retryKeyframeAtUs = timestamp + KEYFRAME_RETRY_US;
     if (repeated) repeatedFrames++;
     submitted++;
     return true;
@@ -352,23 +370,27 @@ function runPacing() {
   const duration = frameTimestampUs(frameIndex + 1) - timestamp;
   lastFrameIndex = frameIndex;
   lastTimestampUs = timestamp;
+  if (retryKeyframeAtUs !== null && timestamp < retryKeyframeAtUs) {
+    scheduleNextFrame();
+    return;
+  }
   const sourceReady =
     !placeholder &&
     (renderedSourceFrame ||
       sourceBuffer.length >= SOURCE_BUFFER_FRAMES ||
       mediaTimeMs() >= sourceBufferReadyAt);
-  const source = sourceReady && sourceBuffer.length ? sourceBuffer.shift() : null;
+  // A paused file or image may have no next frame. Consume this one only after submission.
+  const source = sourceReady ? sourceBuffer[0] : null;
   const showPlaceholder = placeholder || (!renderedSourceFrame && !source);
   const repeated = !showPlaceholder && !source;
   try {
     if (submitFrame(source, showPlaceholder, timestamp, duration, repeated) && source) {
+      sourceBuffer.shift().close();
       renderedSourceFrame = true;
     }
   } catch (error) {
     void fail(error);
     return;
-  } finally {
-    if (source) source.close();
   }
   scheduleNextFrame();
 }
@@ -446,14 +468,24 @@ async function readSource(reader, generation) {
   }
 }
 
-async function setSource(readable) {
-  if (!readable || typeof readable.getReader !== "function") {
-    throw new Error("Video worker received an invalid capture stream.");
-  }
+function fileFrames(port) {
+  return new ReadableStream({
+    start(controller) {
+      port.onmessage = ({ data }) => {
+        if (typeof data === "string") { port.close(); controller.error(new Error(data)); }
+        else controller.enqueue(data);
+      };
+    },
+    pull() { port.postMessage(null); },
+    cancel() { port.close(); },
+  }, { highWaterMark: 0 });
+}
+
+async function setSource(frames) {
   await stopSource();
   if (!placeholder) enterPlaceholder();
 
-  sourceReader = readable.getReader();
+  sourceReader = (frames instanceof MessagePort ? fileFrames(frames) : frames).getReader();
   const generation = ++sourceGeneration;
   void readSource(sourceReader, generation);
   postMessage({ type: "source-ready" });
@@ -485,6 +517,8 @@ function postStats() {
     type: "stats",
     stats: {
       queueDrops,
+      oversizedFrames,
+      maxFrameBytes,
       sourceBufferDrops,
       repeatedFrames,
       submittedFps: submittedDelta / elapsed,
@@ -584,10 +618,14 @@ async function init(message) {
   closed = false;
   networkPaused = false;
   placeholder = true;
-  width = message.width;
-  height = message.height;
+  canvas = message.canvas;
+  width = canvas.width;
+  height = canvas.height;
   fps = message.fps;
   bitrateLimit = message.bitrate;
+  maxFrameBytes = message.maxFrameBytes;
+  oversizedFrames = 0;
+  retryKeyframeAtUs = null;
   keyframeInterval = fps;
   framePeriodUs = Math.round(1000000 / Math.max(1, fps));
   audioSampleRate = Number(message.audioSampleRate);
@@ -626,7 +664,6 @@ async function init(message) {
 
   const config = encoderConfig(width, height, fps, bitrateLimit);
   await assertEncoderSupport(config);
-  canvas = new OffscreenCanvas(width, height);
   ctx = canvas.getContext("2d", {
     alpha: false,
     desynchronized: true,
@@ -635,6 +672,7 @@ async function init(message) {
   if (!ctx) throw new Error("OffscreenCanvas 2D context is not available.");
   encoder = createEncoder(config);
   await loadPlaceholderImage(placeholderImageUrl);
+  drawPlaceholder();
   syncAudioClock(message.audioClockSamples);
   statsTimer = setInterval(postStats, 1000);
   postMessage({ type: "ready" });
@@ -670,7 +708,7 @@ async function handleMessage(message) {
   if (message.type === "init") {
     await init(message);
   } else if (message.type === "source" && !closed) {
-    await setSource(message.readable);
+    await setSource(message.frames);
   } else if (message.type === "placeholder" && !closed) {
     await usePlaceholder();
   } else if (message.type === "transport-pause" && !closed) {

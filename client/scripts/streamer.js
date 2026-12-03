@@ -1,14 +1,16 @@
+import { reportError } from "./dom.js";
+import {
+  audioLimitReached, displacedCapture, fileSource, isDevice, isFile, isVideo,
+  openFileSource, sourceIssue, sourceSlot, videoCaptureConstraints,
+} from "./sources.js";
+
 export function createStreamer(app) {
   const config = app.config;
   const ui = app.ui;
   const audioWorkletUrl = new URL("audio-worklet.js", import.meta.url);
   const aacWorkerUrl = new URL("aac-worker.js", import.meta.url);
-  const videoWorkerUrl = new URL("video-worker.js", import.meta.url);
-  const videoPlaceholderUrl = new URL("static/live-placeholder-1080.webp", location.href).href;
   const maxAudioBufferedBlocks = 6;
   const maxAudioPacketAgeSamples = config.sampleRate / 2;
-  const maxAudioSendBytesPerSecond = 48000;
-  const maxAudioSendBurstBytes = maxAudioSendBytesPerSecond;
 
   async function requestScreenWakeLock() {
     if (!("wakeLock" in navigator)) return null;
@@ -80,24 +82,19 @@ export function createStreamer(app) {
   }
 
   async function getDisplayMediaCompat(primary, fallbacks = []) {
-    try {
-      return await navigator.mediaDevices.getDisplayMedia(primary);
-    } catch (error) {
-      if (!isDisplayMediaConstraintError(error)) throw error;
-      let lastError = error;
-      for (const constraints of fallbacks) {
-        try {
-          return await navigator.mediaDevices.getDisplayMedia(constraints);
-        } catch (fallbackError) {
-          if (!isDisplayMediaConstraintError(fallbackError)) throw fallbackError;
-          lastError = fallbackError;
-        }
+    let lastError;
+    for (const constraints of [primary, ...fallbacks]) {
+      try {
+        return await navigator.mediaDevices.getDisplayMedia(constraints);
+      } catch (error) {
+        if (!isDisplayMediaConstraintError(error)) throw error;
+        lastError = error;
       }
-      throw lastError;
     }
+    throw lastError;
   }
 
-  function isMissingAudioDeviceError(error) {
+  function isMissingDeviceError(error) {
     const name = error && error.name;
     return (
       name === "OverconstrainedError" ||
@@ -118,14 +115,6 @@ export function createStreamer(app) {
     };
   }
 
-  function videoCaptureConstraints(width, height, fps) {
-    return {
-      width: { ideal: width },
-      height: { ideal: height },
-      frameRate: { ideal: fps, max: fps },
-    };
-  }
-
   function audioCaptureConstraints() {
     return {
       echoCancellation: false,
@@ -136,38 +125,34 @@ export function createStreamer(app) {
     };
   }
 
-  async function captureAudio(kind, deviceIdOverride = null) {
-    const audio = audioCaptureConstraints();
-    if (kind === "screen") {
-      const video = videoCaptureConstraints(config.videoWidth, config.videoHeight, config.videoFps);
-      return await getDisplayMediaCompat(displayMediaOptions(video, audio), [
-        { video, audio: true },
-        { video: true, audio: true },
-      ]);
-    }
-    const deviceId = deviceIdOverride ?? ui.els.micDeviceEl.value;
-    if (!deviceId) return await navigator.mediaDevices.getUserMedia({ video: false, audio });
-
-    try {
-      return await navigator.mediaDevices.getUserMedia({
-        video: false,
-        audio: { ...audio, deviceId: { exact: deviceId } },
+  async function captureDevice(kind, quality, deviceId = ui.preferredDevice(kind)) {
+    const type = kind === "mic" ? "audio" : "video";
+    const constraints =
+      type === "audio"
+        ? audioCaptureConstraints()
+        : videoCaptureConstraints(quality);
+    const capture = (id) =>
+      navigator.mediaDevices.getUserMedia({
+        [type]: id ? { ...constraints, deviceId: { exact: id } } : constraints,
       });
+    try {
+      return await capture(deviceId);
     } catch (error) {
-      if (!isMissingAudioDeviceError(error)) throw error;
-      ui.saveMicDeviceSelection("");
-      return await navigator.mediaDevices.getUserMedia({ video: false, audio });
+      if (!deviceId || !isMissingDeviceError(error)) throw error;
+      ui.saveDevice(kind, "");
+      return capture("");
     }
   }
 
-  async function captureVideo() {
-    const audio = audioCaptureConstraints();
-    const video = videoCaptureConstraints(config.videoWidth, config.videoHeight, config.videoFps);
-    return await getDisplayMediaCompat(displayMediaOptions(video, audio), [
+  function captureDisplay(kind, quality) {
+    // Audio-only display capture also requires a video track, discarded immediately after selection.
+    const video = videoCaptureConstraints(quality ?? { width: 1280, height: 720, fps: 30 });
+    const fallbacks = [
       { video, audio: true },
       { video: true, audio: true },
-      { video: true, audio: false },
-    ]);
+    ];
+    if (kind === "video") fallbacks.push({ video: true, audio: false });
+    return getDisplayMediaCompat(displayMediaOptions(video, audioCaptureConstraints()), fallbacks);
   }
 
   function removeVideoTracks(mediaStream) {
@@ -178,84 +163,10 @@ export function createStreamer(app) {
   }
 
   function stopMediaStream(mediaStream) {
-    if (mediaStream) mediaStream.getTracks().forEach((track) => track.stop());
-  }
-
-  function closeWebSocket(ws, code, reason) {
-    if (!ws || (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING)) return;
-    try {
-      ws.close(code, reason);
-    } catch (_) {
-      try {
-        ws.close();
-      } catch (_) {}
-    }
-  }
-
-  function createPublisherTransport(ws, onFailure) {
-    let congestedAt = 0;
-    let failed = false;
-    let videoControl = null;
-    let videoPaused = false;
-
-    const pauseVideo = () => {
-      if (!videoControl || videoPaused) return;
-      videoPaused = true;
-      videoControl.pause();
-    };
-
-    const resumeVideo = () => {
-      if (!videoControl || !videoPaused) return;
-      videoPaused = false;
-      videoControl.resume();
-    };
-
-    const abort = (error) => {
-      if (failed) return;
-      failed = true;
-      onFailure(error);
-    };
-
-    return {
-      poll() {
-        if (failed) return false;
-        const now = performance.now();
-        const queued = ws.bufferedAmount;
-        if (queued > config.wsPauseBufferedBytes) {
-          if (!congestedAt) congestedAt = now;
-          pauseVideo();
-        } else if (congestedAt && queued <= config.wsResumeBufferedBytes) {
-          congestedAt = 0;
-          resumeVideo();
-        }
-        if (congestedAt && now - congestedAt >= config.wsStallTimeoutMs) {
-          abort(new Error(`Network upload stalled with ${Math.ceil(queued / 1024)} KB queued.`));
-        }
-        return !failed;
-      },
-      abort,
-      attachVideo(control) {
-        videoControl = control;
-        videoPaused = false;
-        if (congestedAt) pauseVideo();
-      },
-      detachVideo(control) {
-        if (videoControl !== control) return;
-        videoControl = null;
-        videoPaused = false;
-      },
-      close() {
-        failed = true;
-        videoControl = null;
-        videoPaused = false;
-      },
-      get videoPaused() {
-        return videoPaused;
-      },
-      get congested() {
-        return congestedAt !== 0;
-      },
-    };
+    if (!mediaStream) return;
+    const file = fileSource(mediaStream);
+    if (file?.close) file.close();
+    else mediaStream.getTracks().forEach((track) => track.stop());
   }
 
   function closeAudioContext(audioContext) {
@@ -263,16 +174,6 @@ export function createStreamer(app) {
     try {
       void audioContext.close().catch(() => {});
     } catch (_) {}
-  }
-
-  function isSystemSource(kind) {
-    return kind === "screen" || kind === "video";
-  }
-
-  function rejectUnsupportedSource(kind) {
-    if (!isSystemSource(kind) || !ui.systemCaptureDisabled()) return false;
-    ui.showSystemSourceHint(kind);
-    return true;
   }
 
   async function createCaptureNode(audioContext, onBlock) {
@@ -298,6 +199,20 @@ export function createStreamer(app) {
     return node;
   }
 
+  async function supportsNativeAac(mode) {
+    if (!window.isSecureContext || !window.Worker) return false;
+    let encoder;
+    try {
+      encoder = createAacEncoder(mode);
+      await withTimeout(encoder.ready, 4500, "AAC probe timed out");
+      return true;
+    } catch {
+      return false;
+    } finally {
+      encoder?.close();
+    }
+  }
+
   function createAacEncoder(encoderMode, onPacket, onError) {
     const worker = new Worker(aacWorkerUrl, { type: "module" });
     let closed = false;
@@ -315,6 +230,14 @@ export function createStreamer(app) {
     let currentEncodedKbps = 0;
     let name = "Loading AAC";
     let detail = "";
+
+    function fail(error) {
+      if (closed) return;
+      if (!readySettled) {
+        readySettled = true;
+        rejectReady(error);
+      } else onError?.(error);
+    }
 
     const ready = new Promise((resolve, reject) => {
       rejectReady = reject;
@@ -334,22 +257,10 @@ export function createStreamer(app) {
           pendingBlocks = Math.max(0, pendingBlocks - 1);
           codecQueue = Number(message.queue) || 0;
         } else if (message.type === "error") {
-          const error = new Error(message.message || "AAC worker failed.");
-          if (!readySettled) {
-            readySettled = true;
-            reject(error);
-          }
-          onError(error);
+          fail(new Error(message.message || "AAC worker failed."));
         }
       };
-      worker.onerror = (event) => {
-        const error = new Error(event.message || "AAC worker failed.");
-        if (!readySettled) {
-          readySettled = true;
-          reject(error);
-        }
-        onError(error);
-      };
+      worker.onerror = event => fail(new Error(event.message || "AAC worker failed."));
       worker.postMessage({
         type: "init",
         sampleRate: config.sampleRate,
@@ -413,46 +324,10 @@ export function createStreamer(app) {
     return age < 0x80000000 && age > maxAudioPacketAgeSamples;
   }
 
-  function consumeAudioSendBudget(session, bytes) {
-    const now = performance.now();
-    const elapsed = Math.max(0, now - session.audioSendBudgetAt);
-    session.audioSendBudget = Math.min(
-      maxAudioSendBurstBytes,
-      session.audioSendBudget + (elapsed * maxAudioSendBytesPerSecond) / 1000,
-    );
-    session.audioSendBudgetAt = now;
-    if (bytes > session.audioSendBudget) return false;
-    session.audioSendBudget -= bytes;
-    return true;
-  }
-
-  function sendAudioPacket(session, encoder, packet, sourceTimestamp) {
-    if (
-      !session ||
-      app.active !== session ||
-      session.encoder !== encoder ||
-      session.ws.readyState !== WebSocket.OPEN
-    ) {
-      return;
-    }
-    if (audioTimestampIsStale(session, sourceTimestamp)) {
-      encoder.recordDrop();
-      return;
-    }
-    if (!session.transport.poll()) return;
-    if (session.transport.congested || !consumeAudioSendBudget(session, packet.byteLength)) {
-      encoder.recordDrop();
-      return;
-    }
-    try {
-      session.ws.send(packet);
-    } catch (error) {
-      session.transport.abort(error);
-    }
-  }
-
-  function handleAacEncoderError(session, encoder, error) {
-    if (session && app.active === session && session.encoder === encoder) failActive(error);
+  function sendAudioPacket(session, packet, sourceTimestamp) {
+    if (!session || app.active !== session) return;
+    if (audioTimestampIsStale(session, sourceTimestamp) || !session.transport.sendAudio(packet))
+      session.encoder.recordDrop();
   }
 
   function encodeAudioBlock(session, buffer, timestampSamples) {
@@ -471,648 +346,203 @@ export function createStreamer(app) {
     session.encoder.encode(buffer, timestampSamples);
   }
 
-  function createVideoWorker(ws, transport, onError) {
-    const worker = new Worker(videoWorkerUrl);
-    let closed = false;
-    let readySettled = false;
-    let pendingSource = null;
-    let closePromise = null;
-    let closeResolve = null;
-    let terminateTimer = 0;
-    let transportAttached = false;
-    let networkDrops = 0;
-    let latestStats = {
-      queueDrops: 0,
-      repeatedFrames: 0,
-      submittedFps: 0,
-      fps: 0,
-      sourceFps: 0,
-      kbps: 0,
-      queue: 0,
-      path: "placeholder",
-    };
+  function disposeSource(source, stopTracks = true) {
+    if (!source) return;
+    source.events.abort();
+    source.node?.disconnect();
+    source.processor?.disconnect();
+    source.processor?.port.close();
+    source.card?.dispose();
+    if (stopTracks || source.file) stopMediaStream(source.mediaStream);
+  }
 
-    let resolveReady;
-    let rejectReady;
-    const ready = new Promise((resolve, reject) => {
-      resolveReady = resolve;
-      rejectReady = reject;
+  function removeSource(source) {
+    const session = app.active;
+    const slot = sourceSlot(source.kind);
+    if (session?.sources[slot] !== source) return;
+    if (slot === "video") session.video?.placeholder();
+    delete session.sources[slot];
+    disposeSource(source);
+    ui.updateSourceControls();
+  }
+
+  function applyAudioSourceSettings(source) {
+    const { gain, forceMono } = source.settings;
+    source.processor?.port.postMessage({
+      type: "settings",
+      gain,
+      mute: source.muted,
+      forceMono,
     });
-
-    const transportControl = {
-      pause() {
-        if (!closed) worker.postMessage({ type: "transport-pause" });
-      },
-      resume() {
-        if (!closed) worker.postMessage({ type: "transport-resume" });
-      },
-    };
-
-    const rejectPending = (error) => {
-      if (pendingSource) {
-        clearTimeout(pendingSource.timer);
-        pendingSource.reject(error);
-        pendingSource = null;
-      }
-    };
-
-    const terminate = () => {
-      clearTimeout(terminateTimer);
-      terminateTimer = 0;
-      if (transportAttached) {
-        transport.detachVideo(transportControl);
-        transportAttached = false;
-      }
-      worker.terminate();
-      if (closeResolve) {
-        closeResolve();
-        closeResolve = null;
-      }
-    };
-
-    const fail = (error) => {
-      rejectPending(error);
-      const wasReady = readySettled;
-      if (!readySettled) {
-        readySettled = true;
-        rejectReady(error);
-      }
-      if (closed) return;
-      closed = true;
-      terminate();
-      if (wasReady) onError(error);
-    };
-
-    worker.onmessage = (event) => {
-      const message = event.data || {};
-      if (message.type === "ready") {
-        if (!readySettled) {
-          transport.attachVideo(transportControl);
-          transportAttached = true;
-          readySettled = true;
-          resolveReady();
-        }
-      } else if (message.type === "source-ready" && pendingSource) {
-        clearTimeout(pendingSource.timer);
-        pendingSource.resolve();
-        pendingSource = null;
-      } else if (message.type === "packet") {
-        if (closed || !app.active || app.active.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
-        if (!transport.poll()) return;
-        if (transport.videoPaused) {
-          networkDrops++;
-          return;
-        }
-        try {
-          ws.send(message.packet);
-        } catch (error) {
-          transport.abort(error);
-        }
-      } else if (message.type === "stats") {
-        latestStats = message.stats || latestStats;
-      } else if (message.type === "closed") {
-        terminate();
-      } else if (message.type === "error") {
-        fail(new Error(message.message || "Video worker failed."));
-      }
-    };
-    worker.onerror = (event) => fail(new Error(event.message || "Video worker failed."));
-
-    return {
-      ready,
-      init(audioClockSamples) {
-        worker.postMessage({
-          type: "init",
-          width: config.videoWidth,
-          height: config.videoHeight,
-          fps: config.videoFps,
-          bitrate: config.videoBitrate,
-          audioClockSamples,
-          audioSampleRate: config.sampleRate,
-          placeholderUrl: videoPlaceholderUrl,
-        });
-      },
-      syncAudioClock(timestampSamples) {
-        if (!closed) worker.postMessage({ type: "audio-clock", timestampSamples });
-      },
-      source(readable) {
-        if (closed) {
-          return Promise.reject(new Error("Video worker is closed."));
-        }
-        if (pendingSource) {
-          return Promise.reject(new Error("Video source change is already running."));
-        }
-        return new Promise((resolve, reject) => {
-          const timer = setTimeout(() => {
-            if (pendingSource) fail(new Error("Video worker did not accept the capture stream."));
-          }, 5000);
-          pendingSource = { resolve, reject, timer };
-          try {
-            worker.postMessage({ type: "source", readable }, [readable]);
-          } catch (error) {
-            clearTimeout(timer);
-            pendingSource = null;
-            reject(error);
-          }
-        });
-      },
-      placeholder() {
-        if (!closed) worker.postMessage({ type: "placeholder" });
-      },
-      close() {
-        if (closePromise) return closePromise;
-        closed = true;
-        const error = new Error("Video worker is closed.");
-        rejectPending(error);
-        if (!readySettled) {
-          readySettled = true;
-          rejectReady(error);
-        }
-        closePromise = new Promise((resolve) => {
-          closeResolve = resolve;
-        });
-        try {
-          worker.postMessage({ type: "close" });
-          terminateTimer = setTimeout(terminate, 1000);
-        } catch (_) {
-          terminate();
-        }
-        return closePromise;
-      },
-      stats() {
-        return {
-          ...latestStats,
-          networkDrops,
-          networkPaused: transport.videoPaused,
-        };
-      },
-    };
+    source.card?.sync();
   }
 
-  function videoTrackSettings(track) {
-    try {
-      const settings = track?.getSettings?.() || {};
-      return {
-        width: Number(settings.width) || 0,
-        height: Number(settings.height) || 0,
-        fps: Number(settings.frameRate) || 0,
-        resizeMode: settings.resizeMode || "unknown",
-      };
-    } catch (_) {
-      return { width: 0, height: 0, fps: 0, resizeMode: "unknown" };
+  async function requestSource(kind, options, quality) {
+    if (isFile(kind)) return openFileSource(kind, options, quality);
+    const request = isDevice(kind) ? captureDevice(kind, quality, options.deviceId) : captureDisplay(kind, quality);
+    const stream = await requestMedia(request, "Timed out waiting for source selection.");
+    if (kind === "screen") removeVideoTracks(stream);
+    if (!(isVideo(kind) ? stream.getVideoTracks() : stream.getAudioTracks()).length) {
+      stopMediaStream(stream);
+      throw new Error(isVideo(kind) ? "No video track selected." : ui.tr("firstSourceTabAudioHint"));
     }
+    return stream;
   }
 
-  async function constrainVideoTrack(track, width, height, fps) {
-    try {
-      await track.applyConstraints({
-        width: { ideal: width, max: width },
-        height: { ideal: height, max: height },
-        frameRate: { min: fps, ideal: fps, max: fps },
-      });
-    } catch (_) {
-      try {
-        await track.applyConstraints(videoCaptureConstraints(width, height, fps));
-      } catch (_) {}
-    }
-  }
-
-  async function createVideoStreamer(source, ws, transport, onError) {
-    if (!window.Worker) throw new Error("Video workers are not available.");
-    if (!("MediaStreamTrackProcessor" in window)) {
-      throw new Error("MediaStreamTrackProcessor is not available.");
-    }
-    const worker = createVideoWorker(ws, transport, onError);
-    let closed = false;
-    let processorTrack = null;
-    let api = null;
-    let sourceRevision = 0;
-
-    const setSource = async (nextSource) => {
-      if (closed) throw new Error("Video streamer is closed.");
-      const revision = ++sourceRevision;
-      if (nextSource.videoHidden) {
-        stopVideoTrack();
-        worker.placeholder();
-        return true;
-      }
-      const track = nextSource.mediaStream.getVideoTracks()[0];
-      if (!track) throw new Error("Selected source has no video track.");
-      const nextTrack = track.clone();
-      try {
-        nextTrack.contentHint = "motion";
-      } catch (_) {}
-      await constrainVideoTrack(nextTrack, config.videoWidth, config.videoHeight, config.videoFps);
-      try {
-        if (closed || revision !== sourceRevision) {
-          nextTrack.stop();
-          return false;
-        }
-        const nextProcessor = new MediaStreamTrackProcessor({ track: nextTrack, maxBufferSize: 1 });
-        await worker.source(nextProcessor.readable);
-        if (closed || revision !== sourceRevision) {
-          nextTrack.stop();
-          return false;
-        }
-      } catch (error) {
-        nextTrack.stop();
-        throw error;
-      }
-      if (processorTrack) processorTrack.stop();
-      processorTrack = nextTrack;
-      return true;
-    };
-
-    const stopVideoTrack = () => {
-      if (processorTrack) processorTrack.stop();
-      processorTrack = null;
-    };
-
-    try {
-      worker.init(app.active?.audioClockSamples || 0);
-      await withTimeout(worker.ready, 10000, "Video encoder initialization timeout");
-      if (!app.active || app.active.ws !== ws) throw new Error("Video start cancelled.");
-      if (source) await setSource(source);
-      worker.syncAudioClock(app.active.audioClockSamples);
-      api = {
-        source,
-        async setSource(nextSource) {
-          const applied = await setSource(nextSource);
-          if (applied) api.source = nextSource;
-          return applied;
-        },
-        placeholder() {
-          sourceRevision++;
-          stopVideoTrack();
-          api.source = null;
-          worker.placeholder();
-        },
-        syncAudioClock(timestampSamples) {
-          worker.syncAudioClock(timestampSamples);
-        },
-        close() {
-          closed = true;
-          stopVideoTrack();
-          return worker.close();
-        },
-        stats() {
-          const track = videoTrackSettings(processorTrack);
-          return {
-            ...worker.stats(),
-            trackWidth: track.width,
-            trackHeight: track.height,
-            trackFps: track.fps,
-            trackResizeMode: track.resizeMode,
-          };
-        },
-      };
-      return api;
-    } catch (error) {
-      closed = true;
-      stopVideoTrack();
-      await worker.close();
-      throw error;
-    }
-  }
-
-  function disposeVideoSource(source, stopStream = true) {
-    if (!source) return;
-    if (app.active?.video?.source === source) app.active.video.placeholder();
-    disconnectSourceAudio(source);
-    if (source.previewEl) {
-      source.previewEl.pause();
-      source.previewEl.srcObject = null;
-    }
-    source.block?.remove();
-    if (stopStream) stopMediaStream(source.mediaStream);
-  }
-
-  function removeVideoSource(source) {
-    if (!app.active || app.active.sources.video !== source) return;
-    app.active.sources.video = null;
-    disposeVideoSource(source);
-    ui.updateSourceControls();
-    ui.updateStreamStatus();
-  }
-
-  function disposeAudioSource(source, stopStream = true) {
-    if (!source) return;
-    disconnectSourceAudio(source);
-    if (source.block) source.block.remove();
-    if (stopStream) stopMediaStream(source.mediaStream);
-  }
-
-  function createSourceAudio(mediaStream) {
-    const audioContext = app.active.audioContext;
-    return {
-      node: audioContext.createMediaStreamSource(mediaStream),
-      processor: new AudioWorkletNode(audioContext, "source-processor", {
-        numberOfInputs: 1,
-        numberOfOutputs: 1,
-        outputChannelCount: [2],
-      }),
-    };
-  }
-
-  function disconnectSourceAudio(source) {
-    if (!source) return;
-    try {
-      source.node && source.node.disconnect();
-    } catch (_) {}
-    try {
-      source.processor && source.processor.disconnect();
-    } catch (_) {}
-    try {
-      source.processor && source.processor.port.close();
-    } catch (_) {}
-  }
-
-  function initializeSourceAudio(source, settingsKind, settings) {
-    const initial = ui.normalizeRuntimeSourceSettings(
-      settingsKind,
-      settings || ui.loadSourceSettings(settingsKind),
-    );
-    if (source.gainEl) source.gainEl.value = String(initial.gain);
-    if (source.muteEl) source.muteEl.checked = Boolean(initial.mute);
-    if (source.monoEl) source.monoEl.checked = Boolean(initial.forceMono);
-    if (source.kind === "video") source.videoHidden = Boolean(initial.mute);
-    if (source.processor) {
-      source.processor.port.onmessage = (event) => {
-        const message = event.data;
-        if (message && message.type === "level") ui.updateSourceLevel(source, message.peak);
-      };
-    }
-    applyAudioSourceSettings(source);
-    ui.saveSourceSettings(source);
-  }
-
-  function connectSourceAudio(source) {
-    if (!source.processor) return;
-    source.node.connect(source.processor);
-    source.processor.connect(app.active.mixer);
-  }
-
-  function mountSourceBlock(source, previous, replacedSource = null) {
-    const previousBlock = previous?.block;
-    const fallbackBlock = replacedSource?.block;
-    if (previousBlock?.parentNode) previousBlock.replaceWith(source.block);
-    else if (fallbackBlock?.parentNode) fallbackBlock.replaceWith(source.block);
-    else ui.els.sourcesEl.appendChild(source.block);
-  }
-
-  function removeAudioSource(kind, source) {
-    if (!app.active || app.active.sources[kind] !== source) return;
-    app.active.sources[kind] = null;
-    disposeAudioSource(source);
-    ui.updateSourceControls();
-    ui.updateStreamStatus();
-  }
-
-  function installAudioSource(
-    kind,
-    mediaStream,
-    deviceId = kind === "mic" ? ui.els.micDeviceEl.value : "",
-    settings = null,
-  ) {
-    if (!app.active) {
-      stopMediaStream(mediaStream);
+  async function setSessionVideo(session, source = null) {
+    if (session.video) {
+      if (source && !await session.video.setSource(source)) throw new Error("Video source change cancelled.");
       return;
     }
-    const replacedVideo = kind === "screen" ? app.active.sources.video : null;
+    const { openVideoPublisher } = await import("./video-publisher.js");
+    if (app.active !== session) throw new Error("Video start cancelled.");
+    const video = await openVideoPublisher(session, source, ui.createVideoCanvas, error => {
+      if (app.active === session) failActive(error);
+    });
+    if (app.active !== session) {
+      await video.close();
+      throw new Error("Video start cancelled.");
+    }
+    session.video = video;
+  }
+
+  async function installSource(session, kind, stream, options) {
+    const slot = sourceSlot(kind);
+    const previous = session.sources[slot];
+    const file = fileSource(stream);
+    const previousAudioFile = kind === "audioFile" ? previous : null;
+    const resumePlayback = file?.playing || previousAudioFile?.file.media.paused === false;
     const next = {
       kind,
-      name: ui.sourceDisplayName(kind, mediaStream),
-      deviceId,
-      mediaStream,
+      mediaStream: stream,
+      file,
+      events: new AbortController(),
+      deviceId: stream.getTracks()[0]?.getSettings().deviceId || "",
+      hasAudio: file ? file.hasAudio : stream.getAudioTracks().length > 0,
+      videoHidden: Boolean(options.hidden ?? previous?.videoHidden),
+      settings: { ...(previousAudioFile?.settings ?? ui.loadMix(kind)), ...options.settings },
+      get muted() {
+        return this.videoHidden || this.settings.mute;
+      },
     };
-    const previous = app.active.sources[kind];
     try {
-      Object.assign(next, createSourceAudio(mediaStream));
-      ui.createSourceBlock(next);
-      initializeSourceAudio(next, kind, settings);
-      connectSourceAudio(next);
-      mountSourceBlock(next, previous, replacedVideo);
-    } catch (error) {
-      disposeAudioSource(next);
-      throw error;
-    }
-    app.active.sources[kind] = next;
-    if (replacedVideo) app.active.sources.video = null;
-    if (previous) disposeAudioSource(previous);
-    if (replacedVideo) disposeVideoSource(replacedVideo);
-
-    mediaStream.getAudioTracks().forEach((track) => {
-      track.addEventListener("ended", () => removeAudioSource(kind, next), { once: true });
-    });
-
-    ui.updateSourceControls();
-    ui.updateStreamStatus();
-  }
-
-  async function requestAudioSource(kind, deviceId = null) {
-    const mediaStream = await requestMedia(
-      captureAudio(kind, deviceId),
-      "Timed out waiting for browser audio permission/selection.",
-    );
-    if (kind === "screen") removeVideoTracks(mediaStream);
-    if (mediaStream.getAudioTracks().length === 0) {
-      stopMediaStream(mediaStream);
-      throw new Error("No audio track selected");
-    }
-    if (kind === "mic") {
-      try {
-        await ui.refreshMicDevices(ui.els.micDeviceEl.value);
-      } catch (_) {}
-    }
-    return mediaStream;
-  }
-
-  async function requestVideoSource() {
-    if (!app.serverVideoEnabled()) throw new Error("Video is disabled on this server.");
-    const mediaStream = await requestMedia(captureVideo(), "Timed out waiting for browser video selection.");
-    if (mediaStream.getVideoTracks().length === 0) {
-      stopMediaStream(mediaStream);
-      throw new Error("No video track selected");
-    }
-    return mediaStream;
-  }
-
-  function requestSource(kind, deviceId) {
-    return kind === "video" ? requestVideoSource() : requestAudioSource(kind, deviceId);
-  }
-
-  async function installVideoSource(mediaStream, settings = null) {
-    if (!app.active) {
-      stopMediaStream(mediaStream);
-      return;
-    }
-    if (app.active.mode !== "video") throw new Error("This session is audio-only.");
-    const session = app.active;
-    const hasAudio = mediaStream.getAudioTracks().length > 0;
-
-    const next = {
-      kind: "video",
-      name: ui.sourceDisplayName("video", mediaStream),
-      mediaStream,
-      hasAudio,
-      videoHidden: false,
-      node: null,
-      processor: null,
-    };
-    const previous = session.sources.video;
-    const replacedScreen = session.sources.screen;
-    try {
-      if (hasAudio) Object.assign(next, createSourceAudio(mediaStream));
-      ui.createSourceBlock(next);
-      ui.updateSourceVideoPreview(next);
-      initializeSourceAudio(next, "video", settings);
-      if (session.video) {
-        if (!(await session.video.setSource(next))) throw new Error("Video source change cancelled.");
-      } else {
-        const video = await createVideoStreamer(next, session.ws, session.transport, (error) => {
-          if (app.active === session) failActive(error);
+      if (next.hasAudio) {
+        if (isVideo(kind) && audioLimitReached(kind, session.sources)) throw new Error(ui.tr("audioLimit"));
+        next.node = file
+          ? session.audioContext.createMediaElementSource(file.media)
+          : session.audioContext.createMediaStreamSource(stream);
+        next.processor = new AudioWorkletNode(session.audioContext, "source-processor", {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
         });
-        if (app.active !== session) {
-          await video.close();
-          throw new Error("Video start cancelled.");
-        }
-        session.video = video;
+        next.processor.port.onmessage = ({ data }) => next.card?.levels(data.left, data.right);
       }
-      if (app.active !== session) throw new Error("Video source change cancelled.");
-      connectSourceAudio(next);
-      mountSourceBlock(next, previous, replacedScreen);
-      session.sources.video = next;
-      session.sources.screen = null;
-      disposeVideoSource(previous);
-      disposeAudioSource(replacedScreen);
+      next.card = ui.createChannel(next);
+      applyAudioSourceSettings(next);
+      if (isVideo(kind)) await setSessionVideo(session, next);
+      if (app.active !== session) throw new Error("Source change cancelled.");
+      if (next.node) {
+        next.node.connect(next.processor).connect(session.mixer);
+        if (file) file.media.muted = false;
+      }
+      session.sources[slot] = next;
+      next.card.mount();
+      disposeSource(previous);
+      const displaced = displacedCapture(kind, session.sources);
+      if (displaced) removeSource(displaced);
+      const track = isVideo(kind) ? stream.getVideoTracks()[0] : stream.getAudioTracks()[0];
+      track?.addEventListener("ended", () => removeSource(next), { once: true, signal: next.events.signal });
+      if (isDevice(kind)) {
+        ui.saveDevice(kind, next.deviceId);
+        void ui.refreshDevices();
+      }
+      if (resumePlayback) void file.media.play().catch((error) => {
+        if (session.sources[slot] === next && !next.events.signal.aborted) reportError(error);
+      });
+      ui.updateSourceControls();
     } catch (error) {
-      disposeVideoSource(next);
+      disposeSource(next, false);
       throw error;
     }
-
-    mediaStream.getVideoTracks()[0].addEventListener("ended", () => removeVideoSource(next), { once: true });
-    ui.updateSourceControls();
-    ui.updateStreamStatus();
   }
 
-  async function addOrReplaceSource(kind, deviceId = null, settings = null, mediaStreamOverride = null) {
-    if (!app.active || app.sourceRequestInFlight) return;
-    if (rejectUnsupportedSource(kind)) return;
+  function sourceAllowed(kind, mode, session) {
+    return (
+      (!isVideo(kind) || mode === "video") &&
+      !sourceIssue(kind, session?.sources, config.systemCaptureSupported, true)
+    );
+  }
 
+  async function addOrReplaceSource(kind, options = {}, restoring = false) {
     const session = app.active;
-    if (kind === "video" && session.mode !== "video") return;
-    let mediaStream = mediaStreamOverride;
+    if (!session || app.sourceRequestInFlight || (app.restartInFlight && !restoring) || !sourceAllowed(kind, session.mode, session)) return false;
+    let stream = options.stream;
     ui.setSourceRequestBusy(true);
     try {
-      if (!mediaStream) {
-        mediaStream = await requestSource(kind, deviceId);
-      }
-      if (app.active !== session) return;
-      if (kind === "video") {
-        await installVideoSource(mediaStream, settings);
-      } else {
-        installAudioSource(kind, mediaStream, deviceId ?? undefined, settings);
-      }
-      mediaStream = null;
-      ui.updateStreamStatus();
+      stream ??= await requestSource(kind, options, session.videoQuality);
+      if (app.active !== session) return false;
+      await installSource(session, kind, stream, options);
+      stream = null;
+      return true;
     } catch (error) {
-      if (app.active === session && !isMediaSelectionCancelled(error)) {
-        console.error("Source change failed:", error);
-        alert(`Source change failed:\n\n${error.message || error}`);
-      }
+      if (app.active === session && !isMediaSelectionCancelled(error))
+        reportError(error);
+      return false;
     } finally {
-      stopMediaStream(mediaStream);
+      stopMediaStream(stream);
       ui.setSourceRequestBusy(false);
     }
   }
 
-  function connectStream(ws, settings, onListeners, onFailure) {
-    return new Promise((resolve, reject) => {
-      let ready = false;
-      const fail = (error) => {
-        clearTimeout(timer);
-        if (ready) onFailure(error);
-        else reject(error);
-      };
-      const timer = setTimeout(() => fail(new Error("Stream connection timeout.")), 10000);
-      ws.onopen = () => ws.send(JSON.stringify(settings));
-      ws.onmessage = (event) => {
-        let message;
-        try {
-          message = JSON.parse(event.data);
-        } catch (_) {
-          return;
-        }
-        if (message.type !== "ready" && message.type !== "listeners") return;
-        if (Number.isInteger(message.listeners) && message.listeners >= 0) onListeners(message.listeners);
-        if (message.type === "ready" && !ready) {
-          ready = true;
-          clearTimeout(timer);
-          resolve();
-        }
-      };
-      ws.onerror = () => fail(new Error("Streamer WebSocket connection failed."));
-      ws.onclose = (event) =>
-        fail(
-          new Error(`Streamer connection closed (${event.code}${event.reason ? ": " + event.reason : ""}).`),
-        );
-    });
-  }
-
-  async function start(
-    kind,
-    deviceId = null,
-    settings = null,
-    mediaStreamOverride = null,
-    restarting = false,
-  ) {
-    if (rejectUnsupportedSource(kind)) return;
-    if (app.active) {
-      await addOrReplaceSource(kind, deviceId, settings, mediaStreamOverride);
-      return;
-    }
-    if (app.sourceRequestInFlight || !app.serverConnectionReady() || !app.streamMode) return;
+  async function start(kind, options = {}, restarting = false) {
+    if (app.active) return addOrReplaceSource(kind, options);
+    if (app.sourceRequestInFlight || !app.serverConnectionReady() || !app.streamMode) return false;
     const mode = app.streamMode;
-    if (!restarting && mode === "video" && kind !== "video") return;
-    if (mode === "audio" && kind === "video") return;
+    if (!sourceAllowed(kind, mode, null) || (!restarting && mode === "video" && !isVideo(kind))) return false;
     const quality = mode === "video" ? app.selectedVideoQuality() : null;
+    const encoderMode = app.selectedEncoderMode();
     if (mode === "video" && !quality) return;
     const code = app.streamCode;
     if (code.length !== config.streamCodeLength) return;
 
-    let mediaStream = mediaStreamOverride;
+    let mediaStream = options.stream;
     let audioContext = null;
-    let ws = null;
+    let transport = null;
     let encoder = null;
     let session = null;
     let wakeLock = null;
-    let connectionError = null;
+    let startupError = null;
     let listeners = 0;
+    function onFailure(error) {
+      if (!session) startupError ??= error;
+      else if (app.active === session) failActive(error);
+    }
     ui.setSourceRequestBusy(true);
     try {
-      if (!mediaStream && kind) mediaStream = await requestSource(kind, deviceId);
+      if (!window.isSecureContext) throw new Error(ui.tr("streamRequiresHttps"));
+      if (!mediaStream && kind) mediaStream = await requestSource(kind, options, quality);
       encoder = createAacEncoder(
-        app.selectedEncoderMode(),
-        (packet, timestamp) => sendAudioPacket(session, encoder, packet, timestamp),
-        (error) => handleAacEncoderError(session, encoder, error),
+        encoderMode,
+        (packet, timestamp) => sendAudioPacket(session, packet, timestamp),
+        onFailure,
       );
-      const encoderInfo = await withTimeout(encoder.ready, 10000, "Audio encoder initialization timeout");
-      ws = new WebSocket(app.wsUrlForCode(code));
-      await connectStream(
-        ws,
-        mode === "video" ? { mode, video_quality: quality.id } : { mode },
-        (count) => {
+      const [encoderInfo, { openPublisher }] = await Promise.all([
+        withTimeout(encoder.ready, 10000, "Audio encoder initialization timeout"),
+        import("./publisher.js"),
+      ]);
+      transport = openPublisher(app.wsUrlForCode(code), quality ? { mode, video_quality: quality.id } : { mode }, {
+        tr: ui.tr,
+        onFailure,
+        onListeners(count) {
           listeners = count;
           if (app.active === session && session) {
             session.streamListeners = count;
             ui.updateStreamStatus();
           }
         },
-        (error) => {
-          connectionError = error;
-          if (session && app.active === session) failActive(error);
-        },
-      );
+      });
+      const maxFrameBytes = await transport.ready;
 
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
       audioContext = new AudioContextClass({ latencyHint: "interactive", sampleRate: config.sampleRate });
@@ -1131,32 +561,28 @@ export function createStreamer(app) {
       const monitor = audioContext.createGain();
       monitor.gain.value = config.monitorOutputGain;
       wakeLock = await requestScreenWakeLock();
-      if (connectionError || ws.readyState !== WebSocket.OPEN) {
-        throw connectionError || new Error("Stream connection closed during setup.");
+      if (startupError || !transport.open) {
+        throw startupError || new Error("Stream connection closed during setup.");
       }
 
       session = {
         mode,
         videoQuality: quality,
+        maxFrameBytes,
         audioContext,
-        ws,
+        transport,
+        encoderMode,
         encoder,
         audioClockSamples: Math.round(audioContext.currentTime * config.sampleRate),
-        audioSendBudget: maxAudioSendBurstBytes,
-        audioSendBudgetAt: performance.now(),
         video: null,
         mixer,
         captureNode,
         monitor,
         wakeLock,
-        transport: null,
         statsTimer: null,
-        sources: { mic: null, screen: null, video: null },
+        sources: {},
         streamListeners: listeners,
       };
-      session.transport = createPublisherTransport(ws, (error) => {
-        if (app.active === session) failActive(error);
-      });
       app.active = session;
       setMediaSessionPlaying(true);
       mixer.connect(captureNode);
@@ -1165,33 +591,24 @@ export function createStreamer(app) {
       await withTimeout(audioContext.resume(), 10000, "Audio context start timeout");
       if (app.active !== session) throw new Error("Stream start cancelled.");
       session.audioClockSamples = Math.round(audioContext.currentTime * config.sampleRate);
-      if (kind === "video") await installVideoSource(mediaStream, settings);
-      else {
-        if (kind) installAudioSource(kind, mediaStream, deviceId ?? undefined, settings);
-        if (mode === "video") {
-          const video = await createVideoStreamer(null, ws, session.transport, (error) => {
-            if (app.active === session) failActive(error);
-          });
-          if (app.active !== session) {
-            await video.close();
-            throw new Error("Stream start cancelled.");
-          }
-          session.video = video;
-        }
+      if (kind) {
+        await installSource(session, kind, mediaStream, options);
+        mediaStream = null; // The session now owns the source.
       }
-      mediaStream = null;
+      if (mode === "video" && !session.video) await setSessionVideo(session);
       if (app.active !== session) throw new Error("Stream start cancelled.");
       ui.setStreamingControls(true);
       ui.updateStreamStatus(encoderInfo);
       session.statsTimer = setInterval(() => {
         if (app.active === session) ui.updateStreamStatus(session.encoder.stats());
       }, 1000);
+      return true;
     } catch (error) {
       const handled = Boolean(session && app.active !== session);
       if (session && app.active === session) cleanup();
-      else {
+      else if (!session) {
         encoder?.close();
-        closeWebSocket(ws, 3000, "start failed");
+        transport?.close(3000, "start failed");
         closeAudioContext(audioContext);
         if (wakeLock) void wakeLock.release().catch(() => {});
         ui.setStreamingControls(false);
@@ -1199,7 +616,7 @@ export function createStreamer(app) {
       stopMediaStream(mediaStream);
       if (!handled && !isMediaSelectionCancelled(error)) {
         console.error("Stream start failed:", error);
-        alert(`Stream start failed:\n\n${error?.message || error}`);
+        reportError(error);
       }
     } finally {
       ui.setSourceRequestBusy(false);
@@ -1208,32 +625,44 @@ export function createStreamer(app) {
 
   function failActive(error = new Error("Stream stopped unexpectedly.")) {
     if (!app.active) return;
-    const message = error?.message || String(error);
     console.error("Stream stopped:", error);
     cleanup();
-    alert(`Stream stopped:\n\n${message}`);
+    reportError(error);
   }
 
   function stop() {
     cleanup();
+    app.selectMode(null);
   }
 
   async function restartActiveWithCurrentSources() {
-    const sources = ui.activeSourceSpecs();
     if (!app.active) return;
+    const sources = Object.values(app.active.sources).map((source) => ({
+      kind: source.kind,
+      deviceId: source.deviceId,
+      settings: { ...source.settings },
+      hidden: source.videoHidden,
+      ...(source.file
+        ? {
+            file: source.file.file,
+            position: source.file.media?.currentTime,
+            playing: source.file.media?.paused === false,
+            loop: source.file.media?.loop,
+          }
+        : { stream: source.mediaStream }),
+    }));
 
     cleanup({ stopStreams: false, updateControls: false });
     const first = sources.shift();
-    await start(first?.kind, first?.deviceId, first?.settings, first?.mediaStream, true);
+    await start(first?.kind, first, true);
     if (!app.active) {
-      stopMediaStream(first?.mediaStream);
-      for (const source of sources) stopMediaStream(source.mediaStream);
+      stopMediaStream(first?.stream);
+      for (const source of sources) stopMediaStream(source.stream);
       return;
     }
     for (const source of sources) {
-      if (app.active)
-        await addOrReplaceSource(source.kind, source.deviceId, source.settings, source.mediaStream);
-      else stopMediaStream(source.mediaStream);
+      if (app.active) await addOrReplaceSource(source.kind, source, true);
+      else stopMediaStream(source.stream);
     }
   }
 
@@ -1256,9 +685,7 @@ export function createStreamer(app) {
     try {
       current.monitor.disconnect();
     } catch (_) {}
-    disposeAudioSource(current.sources.mic, stopStreams);
-    disposeAudioSource(current.sources.screen, stopStreams);
-    disposeVideoSource(current.sources.video, stopStreams);
+    for (const source of Object.values(current.sources)) disposeSource(source, stopStreams);
     try {
       current.video && current.video.close();
     } catch (_) {}
@@ -1269,58 +696,32 @@ export function createStreamer(app) {
       void current.wakeLock.release().catch(() => {});
     }
     setMediaSessionPlaying(false);
-    closeWebSocket(current.ws, 1000, "stop");
     closeAudioContext(current.audioContext);
   }
 
-  function applyAudioSourceSettings(source) {
-    ui.updateMuteState(source);
-    if (!source.processor || !source.muteEl) return;
-    ui.updateGainValue(source);
-    source.processor.port.postMessage({
-      type: "settings",
-      gain: ui.sourceGain(source),
-      mute: Boolean(source.videoHidden) || source.muteEl.checked,
-      forceMono: Boolean(source.monoEl && source.monoEl.checked),
-    });
-  }
-
-  function setVideoSourceHidden(source, hidden) {
-    if (!source || source.kind !== "video") return;
-    source.videoHidden = Boolean(hidden);
-    if (source.muteEl) source.muteEl.checked = source.videoHidden;
-    applyAudioSourceSettings(source);
-    if (app.active && app.active.video && app.active.sources.video === source) {
-      if (source.videoHidden) {
-        app.active.video.placeholder();
-        app.active.video.source = source;
-      } else {
-        const video = app.active.video;
-        void video.setSource(source).catch((error) => {
-          console.error("Video source restore failed:", error);
-          if (!app.active || app.active.video !== video || app.active.sources.video !== source) return;
-          source.videoHidden = true;
-          if (source.muteEl) source.muteEl.checked = true;
-          applyAudioSourceSettings(source);
-          ui.updateSourceControls();
-          ui.updateStreamStatus();
-        });
-      }
-    }
-    ui.updateStreamStatus();
-  }
-
   function toggleVideoSourceHidden(source) {
-    setVideoSourceHidden(source, !source.videoHidden);
+    const session = app.active;
+    if (!session?.video || session.sources.video !== source) return;
+    source.videoHidden = !source.videoHidden;
+    applyAudioSourceSettings(source);
+    void session.video.setSource(source).catch(error => {
+      if (app.active !== session || session.sources.video !== source) return;
+      source.videoHidden = true;
+      session.video.placeholder();
+      applyAudioSourceSettings(source);
+      reportError(error);
+      ui.updateStreamStatus();
+    });
+    ui.updateStreamStatus();
   }
 
   return {
     start,
     stop,
+    supportsNativeAac,
     refreshScreenWakeLock,
     addOrReplaceSource,
-    removeAudioSource,
-    removeVideoSource,
+    removeSource,
     applyAudioSourceSettings,
     toggleVideoSourceHidden,
     restartActiveWithCurrentSources,

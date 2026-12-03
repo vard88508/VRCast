@@ -21,8 +21,7 @@ use super::limits::{
     ConnectionGuard, StreamerIpGuard, TokenBucket, try_acquire_connection, try_acquire_streamer_ip,
 };
 use super::media::{
-    AudioMessage, StreamerMediaFrame, VideoFrame, VideoMessage, h264_sdp_fmtp,
-    parse_streamer_media_frame,
+    AudioMessage, StreamerMediaFrame, VideoFrame, VideoMessage, parse_streamer_media_frame,
 };
 use super::{
     AAC_ABUSE_BURST_SECS, AAC_ABUSE_MAX_FRAMES_PER_SECOND, AAC_ABUSE_MAX_INGEST_BYTES_PER_SECOND,
@@ -57,7 +56,7 @@ pub(crate) fn parse_stream_start(
     let quality = match start.mode {
         StreamMode::Audio if start.video_quality.is_none() => None,
         StreamMode::Audio => return Err("audio mode cannot select video quality"),
-        StreamMode::Video if !config.video_enabled => return Err("video is disabled"),
+        StreamMode::Video if !config.video_enabled() => return Err("video is disabled"),
         StreamMode::Video => Some(
             *config
                 .video_qualities
@@ -118,6 +117,7 @@ impl MediaTimestampNormalizer {
 }
 
 struct StreamerGuard {
+    _cluster_lease: Option<super::cluster::Lease>,
     state: Arc<AppState>,
     key: String,
     channel: Arc<Channel>,
@@ -134,6 +134,9 @@ impl Drop for StreamerGuard {
         block_streamer_ip_if_blacklisted(&self.state, &self.key, self.ip);
         self.channel.mode.store(0, Ordering::Release);
         self.channel.set_video_fmtp(None);
+        if let Some(cluster) = &self.state.cluster {
+            cluster.publish(&self.state, &self.key, &self.channel);
+        }
         advance_stream_generation(&self.channel);
         wake_media_listeners(&self.channel);
         if let Some(mode) = self.mode {
@@ -145,7 +148,26 @@ impl Drop for StreamerGuard {
         self.state.active_streamers.fetch_sub(1, Ordering::AcqRel);
         // Release the reservation only after the old session has cleared its state.
         self.channel.streamer.store(false, Ordering::Release);
+        if let Some(cluster) = &self.state.cluster {
+            cluster.refresh(&self.state, &self.key);
+        }
         cleanup_channel(&self.state, &self.key, &self.channel);
+    }
+}
+
+// Check both ID lists even if the IP is already blocked: each ID owns its ban.
+fn publisher_block_reason(state: &AppState, key: &str, ip: IpAddr) -> Option<&'static str> {
+    let local_id = block_streamer_ip_if_blacklisted(state, key, ip);
+    let remote = state
+        .cluster
+        .as_ref()
+        .is_some_and(|c| c.remote_block(key, ip));
+    if local_id {
+        Some("stream is blacklisted")
+    } else if remote || streamer_ip_is_blocked(state, ip) {
+        Some("streamer is blocked")
+    } else {
+        None
     }
 }
 
@@ -179,23 +201,9 @@ pub(crate) async fn stream_ws(
 
     let key = hash_code(&query.code);
     let stream_id = stream_id_for_log(&key);
-    if block_streamer_ip_if_blacklisted(&state, &key, ip) {
-        warn!(%peer, %stream_id, "rejected blacklisted stream");
-        return text_response_with_cors(
-            StatusCode::FORBIDDEN,
-            "stream is blacklisted\n",
-            &headers,
-            &state.config,
-        );
-    }
-    if streamer_ip_is_blocked(&state, ip) {
-        warn!(%peer, "rejected blocked streamer");
-        return text_response_with_cors(
-            StatusCode::FORBIDDEN,
-            "streamer is blocked\n",
-            &headers,
-            &state.config,
-        );
+    if let Some(reason) = publisher_block_reason(&state, &key, ip) {
+        warn!(%peer, %stream_id, %reason, "rejected streamer");
+        return text_response_with_cors(StatusCode::FORBIDDEN, reason, &headers, &state.config);
     }
 
     let ip_guard = match try_acquire_streamer_ip(&state, ip) {
@@ -209,6 +217,26 @@ pub(crate) async fn stream_ws(
         Err(reason) => {
             return text_response(StatusCode::TOO_MANY_REQUESTS, reason);
         }
+    };
+
+    let cluster_lease = if let Some(c) = &state.cluster {
+        match c
+            .reserve(
+                &state,
+                super::cluster::Claim::Publisher(Arc::from(key.as_str()), ip),
+            )
+            .await
+        {
+            Ok(lease) => Some(lease),
+            Err(_) => {
+                return text_response(
+                    StatusCode::CONFLICT,
+                    "cluster stream reservation rejected\n",
+                );
+            }
+        }
+    } else {
+        None
     };
 
     let (channel, reserved) = reserve_channel(&state, &key, |channel| {
@@ -238,6 +266,7 @@ pub(crate) async fn stream_ws(
     info!(%peer, %stream_id, "streamer connected");
     let max_message_size = max_ws_message_bytes(&state.config);
     let guard = StreamerGuard {
+        _cluster_lease: cluster_lease,
         state,
         key,
         channel,
@@ -273,14 +302,9 @@ async fn streamer_session(mut socket: WebSocket, mut guard: StreamerGuard) {
     let peer = guard.peer.as_str();
     let ip = guard.ip;
     let stream_id = stream_id_for_log(key);
-    if block_streamer_ip_if_blacklisted(state, key, ip) {
-        warn!(%peer, %stream_id, "disconnected blacklisted streamer during startup");
-        close_for_policy(&mut socket, "stream is blacklisted").await;
-        return;
-    }
-    if streamer_ip_is_blocked(state, ip) {
-        warn!(%peer, "disconnected blocked streamer during startup");
-        close_for_policy(&mut socket, "streamer is blocked").await;
+    if let Some(reason) = publisher_block_reason(state, key, ip) {
+        warn!(%peer, %stream_id, %reason, "disconnected streamer during startup");
+        close_for_policy(&mut socket, reason).await;
         return;
     }
     channel.set_video_fmtp(None);
@@ -302,13 +326,24 @@ async fn streamer_session(mut socket: WebSocket, mut guard: StreamerGuard) {
     let mut video_bytes = 0usize;
     let started_at = Instant::now();
     let mut last_report = Instant::now();
-    let mut last_listeners = channel.listeners.load(Ordering::Acquire);
+    let listeners = || {
+        channel.listeners.load(Ordering::Acquire)
+            + state
+                .cluster
+                .as_ref()
+                .map_or(0, |c| c.remote_listeners(key))
+    };
+    let mut last_listeners = listeners();
     guard.mode = Some(mode);
     state.streams.counter(mode).fetch_add(1, Ordering::AcqRel);
     advance_stream_generation(channel);
     channel.mode.store(mode as u8, Ordering::Release);
+    if let Some(c) = &state.cluster {
+        c.publish(&guard.state, key, channel);
+    }
     wake_media_listeners(channel);
-    if !send_listener_count(&mut socket, "ready", last_listeners).await {
+    let frame_limit = video_quality.map(|_| state.config.max_h264_frame_bytes);
+    if !send_listener_count(&mut socket, "ready", last_listeners, frame_limit).await {
         return;
     }
 
@@ -324,6 +359,10 @@ async fn streamer_session(mut socket: WebSocket, mut guard: StreamerGuard) {
     loop {
         let message = tokio::select! {
             _ = &mut blacklist_notification => {
+                if state.cluster.as_ref().is_some_and(|c| c.remote_block(key,ip) || c.conflict(key)) {
+                    close_for_policy(&mut socket, "cluster publication withdrawn").await;
+                    break;
+                }
                 if block_streamer_ip_if_blacklisted(state, key, ip) {
                     warn!(%peer, %stream_id, "disconnected blacklisted streamer");
                     close_for_policy(&mut socket, "stream is blacklisted").await;
@@ -354,9 +393,9 @@ async fn streamer_session(mut socket: WebSocket, mut guard: StreamerGuard) {
                 break;
             }
             _ = &mut listener_sleep => {
-                let listeners = channel.listeners.load(Ordering::Acquire);
+                let listeners = listeners();
                 if listeners != last_listeners {
-                    if !send_listener_count(&mut socket, "listeners", listeners).await {
+                    if !send_listener_count(&mut socket, "listeners", listeners, None).await {
                         break;
                     }
                     last_listeners = listeners;
@@ -487,13 +526,15 @@ async fn streamer_session(mut socket: WebSocket, mut guard: StreamerGuard) {
                     Ok(StreamerMediaFrame::Video {
                         access_unit,
                         keyframe,
-                        single_nal,
                         source_timestamp,
                     }) => {
                         if keyframe && !video_configured {
-                            match h264_sdp_fmtp(&access_unit) {
+                            match access_unit.sdp_fmtp() {
                                 Ok(fmtp) => {
                                     channel.set_video_fmtp(Some(Arc::from(fmtp)));
+                                    if let Some(c) = &state.cluster {
+                                        c.publish(&guard.state, key, channel);
+                                    }
                                     video_configured = true;
                                 }
                                 Err(reason) => {
@@ -515,7 +556,6 @@ async fn streamer_session(mut socket: WebSocket, mut guard: StreamerGuard) {
                         let frame = VideoFrame {
                             access_unit,
                             keyframe,
-                            single_nal,
                             media_timestamp: video_timestamps.normalize(source_timestamp),
                             published_at: received_at,
                         };
@@ -601,8 +641,18 @@ async fn streamer_session(mut socket: WebSocket, mut guard: StreamerGuard) {
     );
 }
 
-async fn send_listener_count(socket: &mut WebSocket, kind: &str, listeners: usize) -> bool {
-    let message = format!("{{\"type\":\"{kind}\",\"listeners\":{listeners}}}");
+async fn send_listener_count(
+    socket: &mut WebSocket,
+    kind: &str,
+    listeners: usize,
+    frame_limit: Option<usize>,
+) -> bool {
+    let message = match frame_limit {
+        Some(limit) => {
+            format!(r#"{{"type":"{kind}","listeners":{listeners},"max_h264_frame_bytes":{limit}}}"#)
+        }
+        None => format!(r#"{{"type":"{kind}","listeners":{listeners}}}"#),
+    };
     matches!(
         timeout(
             Duration::from_secs(5),

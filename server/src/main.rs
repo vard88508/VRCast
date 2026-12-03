@@ -4,13 +4,16 @@ use axum::{
     http::{
         HeaderMap, HeaderValue, StatusCode,
         header::{
-            ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, HOST, LOCATION, ORIGIN, VARY,
+            ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
+            ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE, AUTHORIZATION, CACHE_CONTROL,
+            CONTENT_TYPE, HOST, LOCATION, ORIGIN, VARY, WWW_AUTHENTICATE,
         },
     },
     response::{IntoResponse, Response},
     routing::get,
 };
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hyper_util::rt::TokioTimer;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,6 +37,7 @@ use tokio::{
 use tracing::{error, info, warn};
 use tracing_subscriber::{EnvFilter, fmt};
 
+mod cluster;
 mod config;
 mod limits;
 mod media;
@@ -89,7 +93,7 @@ const STREAMER_CONTROL_MESSAGES_PER_SECOND: usize = 8;
 const RTCP_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_TOKEN_BUCKET_BURST_SECS: usize = 2;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 #[repr(u8)]
 enum StreamMode {
@@ -113,6 +117,7 @@ impl MediaCounts {
 }
 
 struct AppState {
+    cluster: Option<cluster::Cluster>,
     config: Config,
     channels: StdRwLock<HashMap<String, Arc<Channel>>>,
     stream_blacklist: StdRwLock<HashSet<String>>,
@@ -213,6 +218,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let state = Arc::new(AppState {
+        cluster: config
+            .cluster
+            .as_ref()
+            .map(cluster::Cluster::new)
+            .transpose()?,
         config,
         channels: StdRwLock::new(HashMap::new()),
         stream_blacklist: StdRwLock::new(stream_blacklist),
@@ -227,6 +237,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         log_salt: make_log_salt(),
     });
     install_panic_hook(state.clone());
+    let _cluster_service = match &state.cluster {
+        Some(cluster) => Some(cluster.start(&state).await?),
+        None => None,
+    };
     tokio::spawn(watch_stream_blacklist(state.clone(), blacklist_path));
 
     let app = http_router(state.clone());
@@ -346,6 +360,13 @@ fn block_streamer_ip_if_blacklisted(state: &AppState, key: &str, ip: IpAddr) -> 
         warn!(
             "streamer IP ban table full; new streams blocked until overflowed IDs are removed or the server restarts"
         );
+    } else {
+        return true;
+    }
+    drop(blocked);
+    drop(blacklist);
+    if let Some(c) = &state.cluster {
+        c.record_ban_ip(state, ip);
     }
     true
 }
@@ -380,6 +401,9 @@ fn replace_stream_blacklist(state: &AppState, entries: HashSet<String>) -> Optio
     }
 
     let kicked = notify_blacklisted_streamers(state);
+    if let Some(c) = &state.cluster {
+        c.update_bans(state);
+    }
     Some((entry_count, kicked))
 }
 
@@ -423,7 +447,7 @@ async fn watch_stream_blacklist(state: Arc<AppState>, path: PathBuf) {
 fn http_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/status", get(status))
-        .route("/info", get(server_info))
+        .route("/info", get(server_info).options(info_preflight))
         .route("/stream", get(stream_ws))
         .fallback(redirect)
         .layer(axum::middleware::from_fn_with_state(
@@ -435,11 +459,28 @@ fn http_router(state: Arc<AppState>) -> Router {
 
 async fn rate_limit_http(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    request: axum::extract::Request,
+    ConnectInfo(mut addr): ConnectInfo<SocketAddr>,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if !allow_http_request(&state, addr.ip()) {
+    let ip = http_client_ip(
+        addr.ip(),
+        request.headers(),
+        state.config.trust_loopback_proxy,
+    );
+    if addr.ip() != ip {
+        addr.set_ip(ip);
+        request.extensions_mut().insert(ConnectInfo(addr));
+    }
+
+    if !allow_http_request(&state, ip)
+        || if let Some(c) = &state.cluster {
+            !c.allow_http(ip, state.config.max_http_requests_per_ip_per_minute)
+                .await
+        } else {
+            false
+        }
+    {
         return text_response_with_cors(
             StatusCode::TOO_MANY_REQUESTS,
             "too many requests\n",
@@ -448,6 +489,20 @@ async fn rate_limit_http(
         );
     }
     next.run(request).await
+}
+
+fn http_client_ip(peer: IpAddr, headers: &HeaderMap, trust_loopback_proxy: bool) -> IpAddr {
+    let peer = peer.to_canonical();
+    if trust_loopback_proxy
+        && peer.is_loopback()
+        && let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<IpAddr>().ok())
+    {
+        return ip.to_canonical();
+    }
+    peer
 }
 
 async fn redirect(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -471,9 +526,8 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
 #[derive(Serialize)]
 struct ServerInfo<'a> {
     name: &'a str,
+    version: &'static str,
     description: &'a str,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    official_public: bool,
     rtsp_base: String,
     video: bool,
     video_qualities: &'a [VideoQuality],
@@ -483,24 +537,76 @@ struct ServerInfo<'a> {
     video_listeners: usize,
 }
 
-async fn server_info(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let video_qualities = if state.config.video_enabled {
-        state.config.video_qualities.as_slice()
-    } else {
-        &[]
-    };
+async fn info_preflight(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let mut response = (
+        StatusCode::NO_CONTENT,
+        [
+            (ACCESS_CONTROL_ALLOW_METHODS, "GET"),
+            (ACCESS_CONTROL_ALLOW_HEADERS, "Authorization"),
+            (ACCESS_CONTROL_MAX_AGE, "600"),
+        ],
+    )
+        .into_response();
+    apply_http_cors(response.headers_mut(), &headers, &state.config);
+    response
+}
 
+fn info_password_allowed(headers: &HeaderMap, config: &Config) -> bool {
+    if config.passwords.is_empty() {
+        return true;
+    }
+    let Some((scheme, token)) = headers
+        .get(AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.split_once(' '))
+    else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return false;
+    }
+    let Ok(bytes) = STANDARD.decode(token) else {
+        return false;
+    };
+    let password = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| s.strip_prefix(':'));
+    password_allowed(password, config)
+}
+
+async fn server_info(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !info_password_allowed(&headers, &state.config) {
+        let mut response = text_response_with_cors(
+            StatusCode::UNAUTHORIZED,
+            "invalid server password\n",
+            &headers,
+            &state.config,
+        );
+        response.headers_mut().insert(
+            WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"VRCast\", charset=\"UTF-8\""),
+        );
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
+    }
+    let remote = state
+        .cluster
+        .as_ref()
+        .map(cluster::Cluster::totals)
+        .unwrap_or_default();
     let mut response = axum::Json(ServerInfo {
         name: &state.config.server_name,
+        version: env!("CARGO_PKG_VERSION"),
         description: &state.config.server_description,
-        official_public: state.config.official_public,
         rtsp_base: public_rtsp_base(&state.config, &headers),
-        video: state.config.video_enabled,
-        video_qualities,
-        audio_streams: state.streams.audio.load(Ordering::Acquire),
-        video_streams: state.streams.video.load(Ordering::Acquire),
-        audio_listeners: state.listeners.audio.load(Ordering::Acquire),
-        video_listeners: state.listeners.video.load(Ordering::Acquire),
+        video: state.config.video_enabled(),
+        video_qualities: &state.config.video_qualities,
+        audio_streams: state.streams.audio.load(Ordering::Acquire) + remote[0],
+        video_streams: state.streams.video.load(Ordering::Acquire) + remote[1],
+        audio_listeners: state.listeners.audio.load(Ordering::Acquire) + remote[2],
+        video_listeners: state.listeners.video.load(Ordering::Acquire) + remote[3],
     })
     .into_response();
     let response_headers = response.headers_mut();
@@ -511,8 +617,7 @@ async fn server_info(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
 
 fn advance_stream_generation(channel: &Channel) -> usize {
     // Do not reuse a DESCRIBE generation when an idle channel is removed and recreated.
-    static NEXT_GENERATION: AtomicUsize = AtomicUsize::new(1);
-    let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let generation = fresh_generation();
     channel.generation.store(generation, Ordering::Release);
     generation
 }
@@ -520,6 +625,11 @@ fn advance_stream_generation(channel: &Channel) -> usize {
 fn wake_media_listeners(channel: &Channel) {
     let _ = channel.audio_tx.send(AudioMessage::Wake);
     let _ = channel.video_tx.send(VideoMessage::Wake);
+}
+
+fn fresh_generation() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 fn reserve_channel<T>(
@@ -621,7 +731,7 @@ fn password_allowed(password: Option<&str>, config: &Config) -> bool {
 }
 
 fn max_ws_message_bytes(config: &Config) -> usize {
-    let media_bytes = if config.video_enabled {
+    let media_bytes = if config.video_enabled() {
         config.max_h264_frame_bytes
     } else {
         AAC_MAX_ACCESS_UNIT_BYTES
