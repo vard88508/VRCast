@@ -1,6 +1,6 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use super::{AAC_MAX_ACCESS_UNIT_BYTES, Config, H264_MAX_NAL_UNITS, MEDIA_FRAME_HEADER_BYTES};
 
@@ -12,9 +12,8 @@ pub(crate) enum StreamerMediaFrame {
         source_timestamp: u32,
     },
     Video {
-        access_unit: Bytes,
+        access_unit: H264AccessUnit,
         keyframe: bool,
-        single_nal: bool,
         source_timestamp: u32,
     },
 }
@@ -37,9 +36,8 @@ pub(crate) enum VideoMessage {
 
 #[derive(Clone)]
 pub(crate) struct VideoFrame {
-    pub(crate) access_unit: Bytes,
+    pub(crate) access_unit: H264AccessUnit,
     pub(crate) keyframe: bool,
-    pub(crate) single_nal: bool,
     pub(crate) media_timestamp: u64,
     pub(crate) published_at: Instant,
 }
@@ -82,7 +80,7 @@ pub(crate) fn parse_streamer_media_frame(
             })
         }
         0x01 | 0x02 => {
-            if !config.video_enabled {
+            if !config.video_enabled() {
                 return Err("video is disabled on this server");
             }
             if frame.len() < MEDIA_FRAME_HEADER_BYTES {
@@ -90,13 +88,14 @@ pub(crate) fn parse_streamer_media_frame(
             }
             let keyframe = kind == 0x01;
             let source_timestamp = u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]);
-            let access_unit = frame.slice(MEDIA_FRAME_HEADER_BYTES..);
-            let single_nal =
-                inspect_h264_access_unit(&access_unit, keyframe, config.max_h264_frame_bytes)?;
+            let access_unit = H264AccessUnit::parse(
+                frame.slice(MEDIA_FRAME_HEADER_BYTES..),
+                keyframe,
+                config.max_h264_frame_bytes,
+            )?;
             Ok(StreamerMediaFrame::Video {
                 access_unit,
                 keyframe,
-                single_nal,
                 source_timestamp,
             })
         }
@@ -104,131 +103,121 @@ pub(crate) fn parse_streamer_media_frame(
     }
 }
 
-pub(crate) fn validate_h264_access_unit(
-    access_unit: &[u8],
-    keyframe: bool,
-    max_bytes: usize,
-) -> Result<(), &'static str> {
-    inspect_h264_access_unit(access_unit, keyframe, max_bytes).map(drop)
+// Store checked offsets once, alongside the immutable Annex B bytes shared by all viewers.
+#[derive(Clone, Debug)]
+pub(crate) struct H264AccessUnit {
+    bytes: Bytes,
+    index: NalIndex,
 }
 
-fn inspect_h264_access_unit(
-    access_unit: &[u8],
-    keyframe: bool,
-    max_bytes: usize,
-) -> Result<bool, &'static str> {
-    if access_unit.len() < 5 {
-        return Err("h264 access unit is too small");
-    }
-    if access_unit.len() > max_bytes {
-        return Err("h264 access unit is too large");
-    }
-    if let Some(reason) = rejected_container_signature(access_unit) {
-        return Err(reason);
-    }
-
-    let mut saw_slice = false;
-    let mut saw_idr = false;
-    let (nal_count, has_multiple_start_codes) = for_each_h264_nal(access_unit, |nal| {
-        if nal[0] & 0x80 != 0 {
-            return Err("h264 forbidden zero bit is set");
-        }
-        match nal[0] & 0x1f {
-            1 => saw_slice = true,
-            5 => {
-                saw_slice = true;
-                saw_idr = true;
-            }
-            6..=12 | 14 => {}
-            _ => return Err("unsupported h264 nal unit"),
-        }
-        Ok(())
-    })?;
-
-    if !saw_slice {
-        return Err("h264 access unit has no video slice");
-    }
-    if keyframe && !saw_idr {
-        return Err("h264 keyframe has no idr slice");
-    }
-    Ok(nal_count == 1 && !has_multiple_start_codes)
+#[derive(Clone, Debug)]
+enum NalIndex {
+    One((u32, u32)),
+    Many(Arc<[(u32, u32)]>),
 }
 
-pub(crate) fn h264_sdp_fmtp(access_unit: &[u8]) -> Result<String, &'static str> {
-    let mut profile = None;
-    let mut sps = None;
-    let mut pps = None;
-
-    let _ = for_each_h264_nal(access_unit, |nal| {
-        match nal[0] & 0x1f {
-            7 if sps.is_none() => {
-                if nal.len() < 4 {
-                    return Err("h264 sps is too small");
-                }
-                if nal.len() > H264_MAX_PARAMETER_SET_BYTES {
-                    return Err("h264 sps is too large");
-                }
-                profile = Some([nal[1], nal[2], nal[3]]);
-                sps = Some(STANDARD.encode(nal));
-            }
-            8 if pps.is_none() => {
-                if nal.len() > H264_MAX_PARAMETER_SET_BYTES {
-                    return Err("h264 pps is too large");
-                }
-                pps = Some(STANDARD.encode(nal));
-            }
-            _ => {}
+impl H264AccessUnit {
+    pub(crate) fn parse(
+        bytes: Bytes,
+        keyframe: bool,
+        max_bytes: usize,
+    ) -> Result<Self, &'static str> {
+        if bytes.len() < 5 {
+            return Err("h264 access unit is too small");
         }
-        Ok(())
-    })?;
+        if bytes.len() > max_bytes || bytes.len() > u32::MAX as usize {
+            return Err("h264 access unit is too large");
+        }
+        if let Some(reason) = rejected_container_signature(&bytes) {
+            return Err(reason);
+        }
 
-    let [profile, compatibility, level] = profile.ok_or("h264 access unit has no sps")?;
-    let sps = sps.ok_or("h264 access unit has no sps")?;
-    let pps = pps.ok_or("h264 access unit has no pps")?;
-    Ok(format!(
-        "packetization-mode=1; profile-level-id={profile:02x}{compatibility:02x}{level:02x}; sprop-parameter-sets={sps},{pps}"
-    ))
-}
-
-fn for_each_h264_nal<F>(access_unit: &[u8], mut f: F) -> Result<(usize, bool), &'static str>
-where
-    F: FnMut(&[u8]) -> Result<(), &'static str>,
-{
-    let mut nal_start = start_h264_payload(access_unit)?;
-    let mut count = 0usize;
-    let mut has_multiple_start_codes = false;
-
-    loop {
-        let next = find_h264_start_code(access_unit, nal_start);
-        let nal_end = next.map_or(access_unit.len(), |(index, _)| index);
-        if nal_end > nal_start {
+        let mut saw_slice = false;
+        let mut saw_idr = false;
+        let mut offsets = [(0, 0); H264_MAX_NAL_UNITS];
+        let mut count = 0;
+        let mut next = find_h264_start_code(&bytes, 0);
+        if next.is_none() {
+            return Err("expected annex-b h264 start code");
+        }
+        while let Some((prefix, len)) = next {
+            let start = prefix + len;
+            next = find_h264_start_code(&bytes, start);
+            let end = next.map_or(bytes.len(), |(i, _)| i);
+            if start == end {
+                continue;
+            }
+            let slot = offsets.get_mut(count).ok_or("too many h264 nal units")?;
+            *slot = (start as u32, end as u32);
             count += 1;
-            if count > H264_MAX_NAL_UNITS {
-                return Err("too many h264 nal units");
+            let header = bytes[start];
+            if header & 0x80 != 0 {
+                return Err("h264 forbidden zero bit is set");
             }
-            f(&access_unit[nal_start..nal_end])?;
+            match header & 0x1f {
+                1 => saw_slice = true,
+                5 => {
+                    saw_slice = true;
+                    saw_idr = true;
+                }
+                6..=12 | 14 => {}
+                _ => return Err("unsupported h264 nal unit"),
+            }
         }
 
-        let Some((start, len)) = next else {
-            break;
+        if !saw_slice {
+            return Err("h264 access unit has no video slice");
+        }
+        if keyframe && !saw_idr {
+            return Err("h264 keyframe has no idr slice");
+        }
+        let index = if count == 1 {
+            NalIndex::One(offsets[0])
+        } else {
+            NalIndex::Many(Arc::from(&offsets[..count]))
         };
-        has_multiple_start_codes = true;
-        nal_start = start + len;
+        Ok(Self { bytes, index })
     }
 
-    if count == 0 {
-        return Err("h264 access unit has no nal units");
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len()
     }
-    Ok((count, has_multiple_start_codes))
+    pub(crate) fn into_bytes(self) -> Bytes {
+        self.bytes
+    }
+
+    pub(crate) fn nals(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        let offsets = match &self.index {
+            NalIndex::One(pair) => std::slice::from_ref(pair),
+            NalIndex::Many(pairs) => pairs.as_ref(),
+        };
+        offsets
+            .iter()
+            .map(|&(s, e)| &self.bytes[s as usize..e as usize])
+    }
+
+    pub(crate) fn sdp_fmtp(&self) -> Result<String, &'static str> {
+        let find = |kind| self.nals().find(|nal| nal[0] & 0x1f == kind);
+        let sps = find(7).ok_or("h264 access unit has no sps")?;
+        let pps = find(8).ok_or("h264 access unit has no pps")?;
+        if sps.len() < 4 {
+            return Err("h264 sps is too small");
+        }
+        if sps.len() > H264_MAX_PARAMETER_SET_BYTES || pps.len() > H264_MAX_PARAMETER_SET_BYTES {
+            return Err("h264 parameter set is too large");
+        }
+        let mut fmtp = format!(
+            "packetization-mode=1; profile-level-id={:02x}{:02x}{:02x}; sprop-parameter-sets=",
+            sps[1], sps[2], sps[3]
+        );
+        STANDARD.encode_string(sps, &mut fmtp);
+        fmtp.push(',');
+        STANDARD.encode_string(pps, &mut fmtp);
+        Ok(fmtp)
+    }
 }
 
-pub(crate) fn start_h264_payload(access_unit: &[u8]) -> Result<usize, &'static str> {
-    find_h264_start_code(access_unit, 0)
-        .map(|(start, len)| start + len)
-        .ok_or("expected annex-b h264 start code")
-}
-
-pub(crate) fn find_h264_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+fn find_h264_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
     let mut i = from;
     while i + 3 <= data.len() {
         if data[i] == 0 && data[i + 1] == 0 {

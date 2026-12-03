@@ -1,11 +1,15 @@
 {
+  "minServerVersion": "3.0.0",
   "langs": {
     "en": "English",
     "ja": "日本語",
     "ru": "Русский"
   },
   "servers": [
-    "https://eu.stream.vard.cc"
+    "https://eu.vrcast.net"
   ],
-  "remoteData": "https://gist.githubusercontent.com/vard88508/a4dc6a35e14a0cab912c5276000d29e0/raw/VRCStreamerRemoteData.json"
+  "remoteData": {
+    "motd": "https://gist.githubusercontent.com/vard88508/7a3aba6facb009e846f64142f0ce8c17/raw/motd.json",
+    "patrons": "https://gist.githubusercontent.com/vard88508/7a3aba6facb009e846f64142f0ce8c17/raw/patrons.json"
+  }
 }

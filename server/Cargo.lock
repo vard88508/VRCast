@@ -3,17 +3,22 @@
 version = 4
 
 [[package]]
-name = "VRCStreamer"
-version = "0.1.0"
+name = "VRCast"
+version = "3.0.0"
 dependencies = [
  "axum",
  "axum-server",
  "base64",
  "bytes",
+ "futures-util",
+ "hyper-util",
  "rustls",
+ "rustls-webpki",
  "serde",
+ "serde_json",
  "sha2",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
 ]

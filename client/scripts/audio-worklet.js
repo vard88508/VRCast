@@ -4,7 +4,7 @@ class SourceProcessor extends AudioWorkletProcessor {
     this.gain = 1;
     this.mute = false;
     this.forceMono = false;
-    this.levelPeak = 0;
+    this.leftPeak = this.rightPeak = 0;
     this.levelFrames = 0;
     this.levelInterval = Math.round(sampleRate / 15);
     this.port.onmessage = event => {
@@ -28,12 +28,12 @@ class SourceProcessor extends AudioWorkletProcessor {
     if (!leftIn || this.mute) {
       leftOut.fill(0);
       if (rightOut !== leftOut) rightOut.fill(0);
-      this.reportLevel(leftOut.length, 0);
+      this.reportLevel(leftOut.length, 0, 0);
       return true;
     }
 
     const rightIn = input[1] || leftIn;
-    let blockPeak = 0;
+    let leftPeak = 0, rightPeak = 0;
     for (let i = 0; i < leftOut.length; i++) {
       let left;
       let right;
@@ -52,20 +52,21 @@ class SourceProcessor extends AudioWorkletProcessor {
       if (rightOut !== leftOut) rightOut[i] = right;
       const absLeft = left < 0 ? -left : left;
       const absRight = right < 0 ? -right : right;
-      const peak = absLeft > absRight ? absLeft : absRight;
-      if (peak > blockPeak) blockPeak = peak;
+      if (absLeft > leftPeak) leftPeak = absLeft;
+      if (absRight > rightPeak) rightPeak = absRight;
     }
-    this.reportLevel(leftOut.length, blockPeak);
+    this.reportLevel(leftOut.length, leftPeak, rightPeak);
     return true;
   }
 
-  reportLevel(frames, peak) {
-    this.levelPeak = Math.max(this.levelPeak, peak);
+  reportLevel(frames, left, right) {
+    this.leftPeak = Math.max(this.leftPeak, left);
+    this.rightPeak = Math.max(this.rightPeak, right);
     this.levelFrames += frames;
     if (this.levelFrames < this.levelInterval) return;
-    this.port.postMessage({ type: "level", peak: this.levelPeak });
+    this.port.postMessage({ left: this.leftPeak, right: this.rightPeak });
     this.levelFrames = 0;
-    this.levelPeak = 0;
+    this.leftPeak = this.rightPeak = 0;
   }
 }
 

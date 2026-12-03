@@ -1,0 +1,76 @@
+name: vrcast
+
+services:
+  vrcast:
+    image: ${VRCAST_IMAGE:-ghcr.io/vard88508/vrcast:latest}
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 15s
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+    environment:
+      BIND_ADDR: 127.0.0.1:${VRCAST_API_PORT:-8080}
+      RTSP_BIND_ADDR: 0.0.0.0:${VRCAST_RTSP_PORT:-554}
+      TRUST_LOOPBACK_PROXY: "true"
+    volumes:
+      - ./data:/data:ro
+    logging:
+      driver: local
+
+  caddy:
+    image: caddy:2.11.9-alpine
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      - vrcast
+    environment:
+      VRCAST_HOST: ${VRCAST_HOST:?Set VRCAST_HOST in .env to your public IP or hostname}
+      VRCAST_HTTPS_PORT: ${VRCAST_HTTPS_PORT:-443}
+      VRCAST_API_PORT: ${VRCAST_API_PORT:-8080}
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    logging:
+      driver: local
+
+volumes:
+  caddy-data:
+  caddy-config:
+
+configs:
+  caddyfile:
+    content: |
+      {
+          admin off
+          auto_https disable_redirects
+          default_sni {$$VRCAST_HOST}
+          servers {
+              protocols h1 h2
+          }
+          log {
+              format filter {
+                  request delete
+              }
+          }
+      }
+
+      https://{$$VRCAST_HOST}:{$$VRCAST_HTTPS_PORT} {
+          tls {
+              issuer acme {
+                  profile shortlived
+                  disable_tlsalpn_challenge
+              }
+          }
+          reverse_proxy 127.0.0.1:{$$VRCAST_API_PORT} {
+              header_up X-Real-IP {remote_host}
+          }
+      }

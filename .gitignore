@@ -1,23 +1,36 @@
 # Rust build output
 /target/
 /server/target/
-/server/VRCStreamer
+/server/VRCast
+/server/VRCast.exe
 
 # Local env and secrets
 .env
 .env.*
 !.env.example
+VRCast.conf
 certs/
 *.key
 *.pem
+*.csr
+*.srl
+node.ext
 
 # Logs and runtime output
 *.log
-/server/blacklist.txt
+blacklist.txt
+/data/
 
 # Temporary dependencies and caches
 node_modules/
 .cache/
+
+# Local design references, not part of the published client
+/client/maket/
+/client/maket2/
+
+# Unpublished release notes
+/docs/changelog.md
 
 # Editor and OS files
 .idea/

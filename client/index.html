@@ -1,134 +1,304 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="gray">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>VRCStreamer - Easy low-latency streaming into VRChat</title>
-  <meta name="description" content="Stream audio and video into VRChat directly from your browser. Low latency, no setup, and no extra software required.">
-  <link rel="icon" href="static/logo.webp" type="image/webp">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VRCast - Easy low-latency streaming into VRChat</title>
+  <meta name="description" content="Stream audio and video into VRChat directly from your browser.">
+  <link rel="icon" href="assets/favicon.webp" type="image/webp">
   <link rel="stylesheet" href="style.css">
-  <link rel="modulepreload" href="scripts/ui.js">
-  <link rel="modulepreload" href="scripts/streamer.js">
   <script type="module" src="scripts/client.js"></script>
 </head>
 <body>
-  <main>
-    <header>
-      <a class="logo" href="">
-        <img src="static/logo.webp" width="256" height="256" alt="">
-        <p>VRCStreamer</p>
-        <p class="version">2.4</p>
+  <div class="page">
+    <header class="site-header">
+      <a class="brand" href="./" aria-label="VRCast home">
+        <span class="brand-image" aria-hidden="true">
+          <span class="stream-indicator"><span></span><span></span><span></span></span>
+        </span>
+        <small>3.0</small>
       </a>
-
-      <div class="server-selection">
-        <div class="text-select server-select-row">
-          <span id="serverSelectDisplay" class="text-select-display server-select-display" aria-hidden="true">Loading...</span>
-          <select id="serverSelect" aria-label="Server">
-            <option value="">Loading...</option>
-          </select>
-          <span id="serverHint" class="server-hint" hidden></span>
+      <div class="server-picker">
+        <button class="server-toggle" type="button" aria-expanded="false" aria-controls="server-options" aria-describedby="server-tooltip">
+          <span class="server-chevron" aria-hidden="true"></span>
+          <span class="server-name">VRCast</span>
+          <span class="server-status">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span class="server-count"></span>
+          </span>
+        </button>
+        <div class="server-options" id="server-options">
+          <div class="server-list"></div>
+          <button class="server-add" data-i18n="addServer" type="button">Add Custom Server</button>
         </div>
-        <p id="serverStats" class="server-stats">🟡 Loading</p>
+        <div class="server-tooltip" id="server-tooltip" role="tooltip"><span class="status-dot" aria-hidden="true"></span><span class="server-details"></span></div>
       </div>
     </header>
 
-    <section id="motd" class="motd" hidden></section>
-
-    <form id="customServerForm" class="custom-server" hidden>
-      <input id="customApi" autocomplete="off" spellcheck="false" placeholder="HTTP API Address">
-      <input id="customPassword" type="password" autocomplete="off" spellcheck="false" placeholder="Password (optional)">
-      <button id="customConnect" type="submit">Connect</button>
-    </form>
-
-    <section id="firstSourceSelection" class="first-source-selection">
-      <h2 id="startTitle">Stream Audio From</h2>
-      <div>
-        <div class="source-choice">
-          <button id="mic" type="button" disabled>
-            <img src="static/mic.webp" width="256" height="256" alt="">
-            <span id="micDeviceLabel">▾ Mic / Input Device</span>
-          </button>
-          <div id="micDeviceWrap" class="text-select source-label-select-wrap" hidden>
-            <span id="micDeviceSelectedLabel" class="text-select-display source-label-select-display">Mic / Input Device</span>
-            <select id="micDevice" class="source-label-select" disabled>
-              <option value="">Mic / Input Device</option>
-            </select>
+    <aside class="motd" aria-label="Message of the day" hidden>
+      <div class="motd-banner" tabindex="0">
+        <div class="motd-viewport">
+          <div class="motd-track">
+            <span class="motd-text"></span>
+            <span class="motd-copy" aria-hidden="true"></span>
           </div>
         </div>
-        <div class="source-choice">
-          <button id="displayAudio" class="is-browser-disabled" type="button" disabled>
-            <img src="static/audio.webp" width="256" height="256" alt="">
-            <span id="displayAudioLabel">Tab / Window / System Audio</span>
-          </button>
-        </div>
-        <div id="videoChoice" class="source-choice" hidden>
-          <button id="displayVideo" class="is-browser-disabled" type="button" disabled>
-            <img src="static/video.webp" width="256" height="256" alt="">
-            <small class="experimental-splash" data-i18n="firstSourceVideoExperimentalBadge">EXPERIMENTAL!!!</small>
-            <span id="displayVideoLabel">Tab / Window / Display Video</span>
-          </button>
-        </div>
       </div>
-      <p id="tabAudioHint" class="tab-audio-hint"></p>
-      <p id="startTip" class="start-tip">
-        Tip: You can mute browser tabs by right-clicking them, so you do not get annoyed by echo while streaming into VRChat.
-      </p>
-    </section>
+    </aside>
 
-    <section id="streamPanel" class="stream-panel" hidden>
-      <h2 id="streamToTitle">Streaming To</h2>
-      <div class="url-wrap">
-        <input id="rtspUrl" readonly spellcheck="false" aria-label="Stream URL">
-        <span id="rtspHint" class="stream-hint" hidden>Click to Copy</span>
+    <main class="stream-main" data-view="mode" aria-labelledby="stream-title">
+      <header class="stream-heading">
+        <button class="stream-back" type="button" aria-label="Back to stream type">
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="m10 4-4 4 4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <h1 id="stream-title" tabindex="-1">Choose what to share</h1>
+        <button class="stop-stream" data-i18n="streamStopButton" type="button">Stop</button>
+      </header>
+
+      <div class="mode-panel">
+        <div class="choices" role="group" aria-label="Stream type">
+          <button class="choice" type="button" disabled data-mode="audio" aria-describedby="audio-description">
+            <span class="choice-icon" aria-hidden="true"></span>
+            <span class="choice-label" data-i18n="streamModeAudio">Audio Only</span>
+          </button>
+          <button class="choice" type="button" disabled data-mode="video" aria-describedby="video-description">
+            <span class="choice-icon" aria-hidden="true"></span>
+            <span class="choice-label" data-i18n="streamModeVideo">Screen/Video + Audio</span>
+          </button>
+        </div>
+        <div class="mode-help">
+          <p class="mode-hint" data-i18n="hoverHint">Hover over an icon to learn more</p>
+          <p id="audio-description" data-i18n="audioHint">The audio link stays active between sessions, so listeners don't need to reload the player</p>
+          <p id="video-description">Share a tab, a window or your screen with audio when available</p>
+        </div>
       </div>
-      <div class="link-actions">
-        <span id="pasteHint">Paste this link into video player</span>
-        <button id="newLink" type="button">Generate Another Link</button>
-      </div>
-      <button id="stop" type="button" disabled>⏹ Stop Streaming</button>
-      <div id="sources"></div>
-      <div id="addSources" class="add-sources"></div>
-      <div class="stream-bottom">
-        <div class="stream-selects">
-          <span id="encoderModeWrap" class="text-select stream-select">
-            <img class="stream-select-icon" src="static/audio.webp" width="256" height="256" alt="">
-            <span id="encoderModeDisplay" class="text-select-display" aria-hidden="true">Native 192 kbps</span>
-            <select id="encoderMode" aria-label="Audio encoder">
-              <option value="native192">Native 192 kbps</option>
-              <option value="wasm192">WASM 192 kbps</option>
-              <option value="wasm320">WASM 320 kbps</option>
+
+      <div class="source-panel">
+        <div class="choices source-options" role="group" aria-label="Sources">
+          <div class="source-help source-prompt">
+            <p role="status">Hover over or tap a source for details</p>
+          </div>
+        </div>
+        <div class="source-settings" role="group" aria-label="Stream settings">
+          <div class="select-shell setting-control">
+            <span class="setting-icon encoder-icon" aria-hidden="true"></span>
+            <select name="audio-encoder" aria-label="Audio encoder">
+              <option value="native192">Native · 192 kbps</option>
+              <option value="wasm192">WASM · 192 kbps</option>
+              <option value="wasm320">WASM · 320 kbps</option>
             </select>
-          </span>
-          <span id="videoQualityWrap" class="text-select stream-select video-quality-select" hidden>
-            <img class="stream-select-icon" src="static/video.webp" width="256" height="256" alt="">
-            <span id="videoQualityDisplay" class="text-select-display" aria-hidden="true"></span>
-            <select id="videoQuality" aria-label="Video quality"></select>
-          </span>
-        </div>
-        <div id="streamInfoWrap" class="stream-info-wrap" tabindex="0">
-          <div id="streamInfo" class="stream-info"></div>
-          <span id="streamInfoHint" class="stream-hint" hidden></span>
+          </div>
+          <div class="select-shell setting-control video-setting">
+            <span class="setting-icon quality-icon" aria-hidden="true"></span>
+            <select name="video-quality" aria-label="Video quality"></select>
+          </div>
         </div>
       </div>
-    </section>
 
-    <footer class="main-footer">
-      <a id="sourceCodeLink" href="https://github.com/vard88508/VRCStreamer" target="_blank" rel="noopener noreferrer">Source Code</a>
-      <span>•</span>
-      <a id="reportBugLink" href="https://github.com/vard88508/VRCStreamer/issues" target="_blank" rel="noopener noreferrer">Report a bug</a>
-      <span id="policiesSeparator" hidden>•</span>
-      <a id="policiesLink" target="_blank" rel="noopener noreferrer" hidden>Policies</a>
-      <span id="reportAbuseSeparator" hidden>•</span>
-      <a id="reportAbuseLink" target="_blank" rel="noopener noreferrer" hidden>Report Abuse</a>
-      <span class="text-select language-select">
-        <span id="languageSelectDisplay" class="text-select-display" data-prefix="🌐 " aria-hidden="true">🌐 Loading...</span>
-        <select id="languageSelect" aria-label="Language">
-          <option value="">Loading...</option>
-        </select>
-      </span>
+      <div class="session-panel">
+        <div class="stream-link">
+          <div class="new-link-control">
+            <button class="new-link" type="button" aria-labelledby="new-link-tip">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M13.5 6.5a5.5 5.5 0 1 0 0 3M13.5 2.5v4h-4"/>
+              </svg>
+            </button>
+            <span id="new-link-tip" role="tooltip" data-i18n="newLink">New link</span>
+          </div>
+          <input aria-label="Stream link" dir="ltr" value="" readonly spellcheck="false">
+          <button class="copy-link copy-action" type="button">
+            <span aria-live="polite">Copy link</span>
+          </button>
+        </div>
+        <section class="mixer" aria-label="Stream sources">
+          <div class="mixer-row">
+            <div class="mixer-video">
+              <div class="empty-video">
+                <div class="video-preview"></div>
+                <button class="add-source" data-mode="video" type="button" aria-label="Add video"><span class="add-plus" aria-hidden="true"></span><span data-i18n="shortVideo">Video</span><span class="setting-icon quality-icon" aria-hidden="true"></span></button>
+              </div>
+            </div>
+            <div class="mixer-audio">
+              <div class="audio-channels"></div>
+              <button class="add-source" data-mode="audio" type="button" aria-label="Add audio"><span class="add-plus" aria-hidden="true"></span><span data-i18n="shortAudio">Audio</span><span class="setting-icon encoder-icon" aria-hidden="true"></span></button>
+            </div>
+          </div>
+        </section>
+        <div class="session-summary">
+          <div class="segmented-bar stream-statistics" role="group" aria-label="Stream statistics">
+            <button type="button" class="stats-toggle" id="stats-toggle" aria-label="Stream statistics" title="Stream statistics" aria-expanded="false" aria-controls="stream-details">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="10"/><path d="M12 16v-4m0-4h.01"/>
+              </svg>
+            </button>
+            <span class="session-bitrate"></span>
+            <span><span class="status-dot" aria-hidden="true"></span><span class="session-listeners"></span></span>
+          </div>
+          <div id="stream-details" role="region" aria-labelledby="stats-toggle" hidden>
+            <pre tabindex="0"></pre>
+            <button type="button" class="stats-copy copy-action icon-only" aria-label="Copy" title="Copy"></button>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-bar">
+        <nav class="segmented-bar footer-links" aria-label="Site links">
+          <a target="_blank" rel="noopener noreferrer" href="https://github.com/vard88508/VRCast" data-i18n="footerSourceCodeLink">Source Code</a>
+          <a target="_blank" rel="noopener noreferrer" href="https://github.com/vard88508/VRCast/issues" data-i18n="footerReportBugLink">Report a bug</a>
+          <a target="_blank" rel="noopener noreferrer" href="https://vard.cc/vrcstreamer/policies/" hidden data-i18n="footerPoliciesLink">Policies</a>
+          <a target="_blank" rel="noopener noreferrer" href="https://vard.cc/vrcstreamer/policies/report-abuse/" hidden data-i18n="footerReportAbuseLink">Report Abuse</a>
+        </nav>
+        <div class="select-shell language-control">
+          <span class="language-value" aria-hidden="true" hidden>
+            <span class="language-flag"></span>
+            <span></span>
+          </span>
+          <select aria-label="Language"></select>
+        </div>
+      </div>
+
+      <section hidden class="patrons" aria-labelledby="patrons-title">
+        <h2 id="patrons-title">Thank you for your support &lt;3</h2>
+        <ul role="list"></ul>
+        <a target="_blank" rel="noopener noreferrer" href="https://patreon.com/vard">patreon.com/vard</a>
+      </section>
     </footer>
+  </div>
 
-    <section id="patrons" class="patrons" hidden></section>
-  </main>
+  <template id="audio-channel">
+    <article class="mixer-channel" data-mode="audio">
+      <div class="channel-icon" aria-hidden="true"><span class="source-glyph"></span></div>
+      <header class="channel-header">
+        <div class="channel-identity"><h2 class="channel-name"><span class="scroll-label"><span></span></span></h2></div>
+        <button class="channel-remove" type="button" aria-label="Remove source" title="Remove source">×</button>
+      </header>
+    </article>
+  </template>
+
+  <template id="mix-controls">
+    <label class="gain-control">
+      <span class="meter-labels" aria-hidden="true"><span>L</span><span>R</span></span>
+      <span class="meter-track">
+        <span class="meter-lane" aria-hidden="true"></span>
+        <span class="meter-lane" aria-hidden="true"></span>
+        <input type="range" min="0" max="150" value="100" aria-label="Source gain">
+      </span>
+      <span class="gain-value" aria-hidden="true">100</span>
+    </label>
+    <button class="channel-mute" type="button" aria-label="Mute source" title="Mute source" aria-pressed="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M4 9h4l5-4v14l-5-4H4z"/>
+        <path class="mute-waves" d="M16 9a4 4 0 0 1 0 6m2-9a8 8 0 0 1 0 12"/>
+        <path class="mute-slash" d="m16 9 5 6m0-6-5 6"/>
+      </svg>
+    </button>
+    <button class="channel-mono" type="button" aria-pressed="false">Mono</button>
+  </template>
+
+  <template id="video-channel">
+    <article class="mixer-channel" data-mode="video">
+      <header class="channel-header">
+        <div class="channel-icon" aria-hidden="true"><span class="source-glyph"></span></div>
+        <div class="channel-identity"><h2 class="channel-name"><span class="scroll-label"><span></span></span></h2></div>
+        <button class="channel-hide" type="button" aria-label="Hide video" title="Hide video" aria-pressed="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z"/>
+            <circle cx="12" cy="12" r="2.5"/>
+            <path class="hide-slash" d="M4 4l16 16"/>
+          </svg>
+        </button>
+        <button class="channel-remove" type="button" aria-label="Remove source">×</button>
+      </header>
+      <div class="video-stage"></div>
+    </article>
+  </template>
+
+  <template id="channel-device">
+    <div class="select-shell channel-device"><select></select></div>
+  </template>
+
+  <template id="file-controls">
+    <div class="file-controls">
+      <button class="file-play" type="button" aria-label="Play" disabled></button>
+      <div class="file-timeline">
+        <input class="file-seek" type="range" min="0" max="0" value="0" step="0.1" aria-label="Seek" disabled>
+        <span class="seek-hint" aria-hidden="true" hidden></span>
+      </div>
+      <span class="file-time"><span>0:00</span> / <span>0:00</span></span>
+      <button class="file-repeat" type="button" aria-label="Repeat" aria-pressed="false">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m17 2 4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4m14-1v2a3 3 0 0 1-3 3H3"/>
+        </svg>
+      </button>
+    </div>
+  </template>
+
+  <template id="stream-title-arrow">
+    <svg class="stream-title-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M3 10h8a4 4 0 0 1 4 4v6m-3-3 3 3 3-3"/>
+    </svg>
+  </template>
+
+  <template id="source-card">
+    <div class="source-card">
+      <div class="choice">
+        <span class="choice-icon" aria-hidden="true"></span>
+        <button class="source-trigger" type="button"></button>
+        <span class="choice-label"></span>
+      </div>
+      <small class="source-note" hidden></small>
+    </div>
+    <div class="source-help source-detail"><p></p></div>
+  </template>
+
+  <input id="media-file-input" type="file" hidden>
+  <div class="drop-overlay" popover="manual" role="status">
+    <div class="drop-prompt">
+      <span class="choice-icon" aria-hidden="true"></span>
+      <p data-i18n="dropFile">Drop an image, audio or video file here</p>
+    </div>
+  </div>
+
+  <dialog class="server-dialog" aria-labelledby="server-dialog-title" aria-describedby="server-setup">
+    <form class="server-form" method="dialog">
+      <header class="dialog-header">
+        <div>
+          <h2 id="server-dialog-title" data-i18n="addServer">Add Custom Server</h2>
+          <p id="server-setup">
+            <a target="_blank" rel="noopener noreferrer" href="https://github.com/vard88508/VRCast#readme" data-i18n="setupGuide">Server setup guide</a>
+          </p>
+        </div>
+        <button type="button" class="dialog-close" aria-label="Close"></button>
+      </header>
+      <input name="address" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="HTTP API Address" aria-label="HTTP API Address" required autofocus>
+      <input name="password" type="password" placeholder="Password (if required)" aria-label="Password (if required)" autocomplete="off">
+      <p class="server-progress" role="status"></p>
+      <button type="submit" data-i18n="customServerConnectButton">Connect</button>
+    </form>
+  </dialog>
+  <dialog class="error-dialog" role="alertdialog" aria-labelledby="error-title" aria-describedby="error-details">
+    <form method="dialog">
+      <h2 id="error-title">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.01"/>
+        </svg>
+        <span data-i18n="errorTitle">Error</span>
+      </h2>
+      <textarea id="error-details" aria-labelledby="error-title" rows="3" readonly spellcheck="false"></textarea>
+      <p class="copy-feedback" role="status">
+        <span data-i18n="streamUrlCopiedHint">Copied!</span>
+        <span data-i18n="copyManually">Select and copy the text manually.</span>
+      </p>
+      <div class="error-actions">
+        <a target="_blank" rel="noopener noreferrer" href="https://github.com/vard88508/VRCast/issues" data-i18n="footerReportBugLink">Report a bug</a>
+        <button type="button" class="error-copy copy-action icon-only" aria-label="Copy" title="Copy"></button>
+        <button type="submit" autofocus>OK</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

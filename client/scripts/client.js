@@ -1,14 +1,16 @@
 import { createStreamer } from "./streamer.js";
 import { createUi } from "./ui.js";
+import { reportError } from "./dom.js";
 
-const aacWorkerUrl = new URL("aac-worker.js", import.meta.url);
 const textEncoder = new TextEncoder();
-const streamCodeCharset = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&()*+,-./:;<=>?@[]^_{|}~";
-const storagePrefix = "vrc-audio-streamer-";
-const storageVersion = "2";
-const systemCaptureSupported = /\b(?:Chrome|Chromium|Edg|OPR)\//i.test(navigator.userAgent)
-  && !/\b(?:CriOS|EdgiOS|OPiOS)\//i.test(navigator.userAgent)
-  && typeof navigator.mediaDevices?.getDisplayMedia === "function";
+const streamCodeCharset =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&()*+,-./:;<=>?@[]^_{|}~";
+const storagePrefix = "vrcast-";
+const storageVersion = "3";
+const systemCaptureSupported =
+  /\b(?:Chrome|Chromium|Edg|OPR)\//i.test(navigator.userAgent) &&
+  !/\b(?:CriOS|EdgiOS|OPiOS)\//i.test(navigator.userAgent) &&
+  typeof navigator.mediaDevices?.getDisplayMedia === "function";
 
 const storageKeys = {
   version: `${storagePrefix}storage-version`,
@@ -18,11 +20,13 @@ const storageKeys = {
   customPassword: `${storagePrefix}custom-password`,
   bookmarkedServers: `${storagePrefix}bookmarked-servers`,
   serverMeta: `${storagePrefix}server-meta`,
-  encoderMode: `${storagePrefix}encoder-mode`,
+  audioEncoder: `${storagePrefix}audio-encoder`,
+  videoEncoder: `${storagePrefix}video-encoder`,
   videoQuality: `${storagePrefix}video-quality`,
   micDevice: `${storagePrefix}mic-device`,
+  cameraDevice: `${storagePrefix}camera-device`,
   language: `${storagePrefix}language`,
-  sourceSettings: `${storagePrefix}source-settings`
+  sourceSettings: `${storagePrefix}source-settings`,
 };
 
 const config = {
@@ -34,15 +38,7 @@ const config = {
   statsRefreshMs: 15000,
   configRefreshMs: 60000,
   monitorOutputGain: 0.0001,
-  videoWidth: 1280,
-  videoHeight: 720,
-  videoFps: 30,
-  videoBitrate: 2000000,
-  videoPlaceholderHoldMs: 15000,
-  wsPauseBufferedBytes: 1024 * 1024,
-  wsResumeBufferedBytes: 256 * 1024,
-  wsStallTimeoutMs: 5000,
-  systemCaptureSupported
+  systemCaptureSupported,
 };
 
 config.expectedEncodedFpsLabel = (config.sampleRate / config.framesPerChunk).toFixed(1);
@@ -50,105 +46,82 @@ config.expectedEncodedFpsLabel = (config.sampleRate / config.framesPerChunk).toF
 const encoderModes = {
   native192: {
     bitrate: 192000,
-    preferNative: true,
-    allowWasmFallback: false,
-    nativeAacBitrates: [192000]
+    native: true,
   },
   wasm192: {
     bitrate: 192000,
-    preferNative: false,
-    allowWasmFallback: true,
-    nativeAacBitrates: []
+    native: false,
   },
   wasm320: {
     bitrate: 320000,
-    preferNative: false,
-    allowWasmFallback: true,
-    nativeAacBitrates: []
-  }
-};
-
-const fallbackServers = [
-  {
-    name: "Local 554",
-    description: "Local test server on default RTSP port 554.",
-    apiBase: "http://127.0.0.1:8081",
-    rtspBase: "rtspt://127.0.0.1"
+    native: false,
   },
-  {
-    name: "Local 8554",
-    description: "Local test server on RTSP port 8554.",
-    apiBase: "http://127.0.0.1:8081",
-    rtspBase: "rtspt://127.0.0.1:8554"
-  }
-];
-
-const defaultClientConfig = {
-  langs: { en: "English" },
-  servers: [],
-  motd: null,
-  patrons: null,
-  remoteData: ""
 };
+
+const fallbackServers = [{ apiBase: "https://eu.vrcast.net" }];
 
 let active = null;
+let streamMode = null;
 let streamCode = "";
 let baseServers = fallbackServers;
-let bookmarkedServers = [];
+let bookmarkedServers = new Map();
 let servers = fallbackServers;
 let serverMetaCache = Object.create(null);
 let serverInfo = null;
 let videoQualities = [];
-let nativeAacAvailable = true;
 let sourceRequestInFlight = false;
-let linkRestartInFlight = false;
-let encoderSwapInFlight = false;
-let customConnectRequested = false;
+let restartInFlight = false;
+let selectedIndex = 0;
 let serverOnline = false;
-let streamUrlRequestSeq = 0;
-let configRequestSeq = 0;
-let remoteDataUrl = "";
-let remoteDataLoaded = false;
-let hasLoadedClientConfig = false;
-let clientConfig = defaultClientConfig;
+const notifiedServerUpdates = new Map();
+let infoPoll = null;
+let infoTimer;
+let nextInfoPoll = 0;
+let streamHash = null;
 
 const app = {
   config,
   storageKeys,
-  get active() { return active; },
-  set active(value) { active = value; },
-  get streamCode() { return streamCode; },
-  get nativeAacAvailable() { return nativeAacAvailable; },
-  set nativeAacAvailable(value) { nativeAacAvailable = Boolean(value); },
-  get sourceRequestInFlight() { return sourceRequestInFlight; },
-  set sourceRequestInFlight(value) { sourceRequestInFlight = Boolean(value); },
-  get linkRestartInFlight() { return linkRestartInFlight; },
-  get encoderSwapInFlight() { return encoderSwapInFlight; },
+  get active() {
+    return active;
+  },
+  set active(value) {
+    active = value;
+  },
+  get streamCode() {
+    return streamCode;
+  },
+  get sourceRequestInFlight() {
+    return sourceRequestInFlight;
+  },
+  set sourceRequestInFlight(value) {
+    sourceRequestInFlight = Boolean(value);
+  },
+  get restartInFlight() {
+    return restartInFlight;
+  },
+  selectMode,
+  get streamMode() {
+    return streamMode;
+  },
   readStorage,
   writeStorage,
   readJsonStorage,
   writeJsonStorage,
   selectedEncoderMode,
-  selectedEncoderModeKey,
   selectedVideoQuality,
-  applyVideoQuality,
   selectedServer,
-  serverKey,
-  serverDisplayName,
   serverDescription,
-  currentServerInfo,
   serverVideoEnabled,
   serverConnectionReady,
   wsUrlForCode,
-  waitForOpen,
-  handleStreamerMessage
 };
 
 const ui = createUi(app);
+const site = createSiteConfig(ui);
 app.ui = ui;
 const streamer = createStreamer(app);
 app.streamer = streamer;
-window.force_resync = streamer.forceResync;
 
 function readStorage(key, fallback = "") {
   try {
@@ -159,7 +132,9 @@ function readStorage(key, fallback = "") {
 }
 
 function writeStorage(key, value) {
-  try { localStorage.setItem(key, value); } catch (_) {}
+  try {
+    localStorage.setItem(key, value);
+  } catch (_) {}
 }
 
 function readJsonStorage(key, fallback) {
@@ -179,8 +154,16 @@ function isRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function resetStorageIfVersionChanged() {
+function initializeStorage() {
   try {
+    // Migrate existing settings on this origin without overwriting new ones.
+    for (const key of Object.values(storageKeys)) {
+      const oldKey = "vrc-audio-streamer-" + key.slice(storagePrefix.length);
+      const value = localStorage.getItem(oldKey);
+      if (value === null) continue;
+      if (localStorage.getItem(key) === null) localStorage.setItem(key, value);
+      localStorage.removeItem(oldKey);
+    }
     if (localStorage.getItem(storageKeys.version) === storageVersion) return;
     const keep = new Set([storageKeys.bookmarkedServers]);
     const keys = [];
@@ -188,7 +171,7 @@ function resetStorageIfVersionChanged() {
       const key = localStorage.key(i);
       if (key && key.startsWith(storagePrefix) && !keep.has(key)) keys.push(key);
     }
-    keys.forEach(key => localStorage.removeItem(key));
+    keys.forEach((key) => localStorage.removeItem(key));
     localStorage.setItem(storageKeys.version, storageVersion);
   } catch (_) {}
 }
@@ -202,20 +185,14 @@ function randomCode() {
 }
 
 function validStoredCode(code) {
-  return typeof code === "string"
-    && code.length === config.streamCodeLength
-    && /^[\x21-\x7e]+$/.test(code);
-}
-
-function saveCode(code) {
-  streamCode = code;
-  writeStorage(storageKeys.code, code);
+  return typeof code === "string" && code.length === config.streamCodeLength && /^[\x21-\x7e]+$/.test(code);
 }
 
 function rotateCode() {
-  const code = randomCode();
-  saveCode(code);
-  return code;
+  streamHash = null;
+  streamCode = randomCode();
+  writeStorage(storageKeys.code, streamCode);
+  return streamCode;
 }
 
 function loadCode() {
@@ -224,7 +201,13 @@ function loadCode() {
 }
 
 async function streamHashHex(text) {
-  const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(text));
+  const input = textEncoder.encode(text);
+  if (!crypto.subtle) {
+    // LAN HTTP has no SubtleCrypto. Keep the private stream code on this device.
+    const { default: sha256 } = await import("./vendor/sha256.js");
+    return sha256().update(input).digest("hex").slice(0, 32);
+  }
+  const digest = await crypto.subtle.digest("SHA-256", input);
   const bytes = new Uint8Array(digest);
   let out = "";
   for (let i = 0; i < 16; i++) out += bytes[i].toString(16).padStart(2, "0");
@@ -241,17 +224,16 @@ function normalizeBase(value, defaultProtocol) {
 function normalizeServerEntry(entry) {
   if (typeof entry === "string") entry = { apiBase: entry };
   if (!isRecord(entry)) return null;
-  const apiBase = entry.apiBase || entry.api || entry.http || entry.host || "";
-  const rtspBase = entry.rtspBase || entry.rtsp || entry.media || "";
+  const apiBase = entry.apiBase || "";
+  const rtspBase = entry.rtspBase || "";
   if (typeof apiBase !== "string" || typeof rtspBase !== "string") return null;
   if (!apiBase.trim()) return null;
   return {
-    name: String(entry.name || entry.label || "").trim(),
+    name: String(entry.name || "").trim(),
     description: String(entry.description || "").trim(),
     apiBase: apiBase.trim(),
     rtspBase: rtspBase.trim(),
     password: String(entry.password || "").trim(),
-    video: entry.video === true
   };
 }
 
@@ -272,7 +254,7 @@ function hostName(value, defaultProtocol) {
 }
 
 function isLoopbackHost(host) {
-  return host === "localhost" || host === "::1" || host.startsWith("127.");
+  return host === "localhost" || host === "[::1]" || host.startsWith("127.");
 }
 
 function isLoopbackBase(value, defaultProtocol) {
@@ -285,17 +267,17 @@ function safeRtspBaseForServer(server, value) {
   return !isLoopbackBase(server.apiBase, "https://") && isLoopbackBase(base, "rtspt://") ? "" : base;
 }
 
-function safeHttpUrl(value) {
+function serverAddress(value) {
   try {
-    const url = new URL(String(value || "").trim());
-    return url.protocol === "http:" || url.protocol === "https:" ? url.href : "";
-  } catch (_) {
-    return "";
-  }
+    const url = new URL(normalizeBase(value, location.protocol + "//"));
+    if (/^https?:$/.test(url.protocol) && !url.username && !url.password && !/[?#]/.test(url.href))
+      return url.href.replace(/\/+$/, "");
+  } catch { /* Invalid addresses are never contacted. */ }
+  return "";
 }
 
-function sameServer(left, right) {
-  return normalizeBase(left.apiBase, "https://") === normalizeBase(right.apiBase, "https://");
+function findServer(list, address) {
+  return address ? list.findIndex(server => serverAddress(server.apiBase) === address) : -1;
 }
 
 function serverKey(server) {
@@ -308,10 +290,8 @@ function normalizeServerMeta(meta) {
   return {
     name: String(meta.name || "").trim(),
     description: String(meta.description || "").trim(),
-    rtspBase: String(meta.rtspBase || meta.rtsp_base || "").trim(),
-    policiesLink: safeHttpUrl(meta.policiesLink || meta.policies_link),
-    reportAbuseLink: safeHttpUrl(meta.reportAbuseLink || meta.report_abuse_link),
-    video: Boolean(meta.video)
+    rtspBase: String(meta.rtspBase || "").trim(),
+    video: Boolean(meta.video),
   };
 }
 
@@ -321,7 +301,7 @@ function loadServerMetaCache() {
   if (!isRecord(saved)) return;
   for (const [key, value] of Object.entries(saved)) {
     const meta = normalizeServerMeta(value);
-    if (meta && (meta.name || meta.description || meta.rtspBase || meta.policiesLink || meta.reportAbuseLink || meta.video)) {
+    if (meta && (meta.name || meta.description || meta.rtspBase || meta.video)) {
       serverMetaCache[key] = meta;
     }
   }
@@ -337,9 +317,7 @@ function savedServerMeta(server) {
 
 function serverDisplayName(server) {
   const meta = savedServerMeta(server);
-  return ((meta && meta.name) || server.name || hostLabel(server.apiBase))
-    .replace(/^[🔊📺]\s*/u, "")
-    .replace(/\s*[🔊📺]\s*$/u, "");
+  return (meta && meta.name) || server.name || hostLabel(server.apiBase);
 }
 
 function serverDescription(server) {
@@ -367,301 +345,228 @@ function serverVideoEnabled() {
   return Boolean(meta && meta.video);
 }
 
-function loadBookmarkedServers() {
-  const saved = readJsonStorage(storageKeys.bookmarkedServers, []);
-  bookmarkedServers = Array.isArray(saved)
-    ? saved.map(normalizeServerEntry).filter(Boolean)
-    : [];
+function serversByAddress(entries) {
+  const result = new Map();
+  if (!Array.isArray(entries)) return result;
+  for (const raw of entries) {
+    const server = normalizeServerEntry(raw);
+    const address = server && serverAddress(server.apiBase);
+    if (address) result.set(address, server);
+  }
+  return result;
 }
 
 function saveBookmarkedServers() {
-  writeJsonStorage(storageKeys.bookmarkedServers, bookmarkedServers);
+  writeJsonStorage(storageKeys.bookmarkedServers, [...bookmarkedServers.values()]);
 }
 
 function rebuildServers() {
-  servers = baseServers.concat(bookmarkedServers);
+  const saved = new Map(bookmarkedServers);
+  servers = baseServers.map(server => {
+    const key = serverAddress(server.apiBase);
+    const bookmark = saved.get(key);
+    saved.delete(key);
+    return bookmark ? { ...server, password: bookmark.password } : server;
+  }).concat([...saved.values()]);
 }
 
-function normalizeRemoteData(payload) {
-  const data = isRecord(payload) ? payload : {};
-  return {
-    motd: isRecord(data.motd) ? data.motd : null,
-    patrons: isRecord(data.patrons) ? data.patrons : null
-  };
-}
-
-function normalizeConfig(payload) {
-  const data = isRecord(payload) ? payload : {};
-  const remoteData = typeof data.remoteData === "string" ? data.remoteData.trim() : "";
-  return {
-    langs: isRecord(data.langs) ? data.langs : { en: "English" },
-    servers: Array.isArray(data.servers) ? data.servers : [],
-    remoteData,
-    ...normalizeRemoteData(data)
-  };
-}
-
-async function fetchJson(urlInput) {
-  const url = new URL(urlInput, location.href);
-  url.searchParams.set("t", String(Date.now()));
-  const response = await fetch(url, { cache: "no-store" });
-  if (!response.ok) throw new Error(`${url.pathname} ${response.status}`);
-  return await response.json();
-}
-
-async function loadRemoteData(url) {
-  if (!url) return null;
-  try {
-    return normalizeRemoteData(await fetchJson(url));
-  } catch (_) {
-    return null;
-  }
-}
-
-function applyPageData(data) {
-  ui.setMotdPayload(data.motd);
-  ui.setPatronsPayload(data.patrons);
-}
-
-async function loadClientConfig() {
-  const seq = ++configRequestSeq;
-  let nextConfig = defaultClientConfig;
-  let fetchedConfig = false;
-  try {
-    nextConfig = normalizeConfig(await fetchJson("config.json"));
-    fetchedConfig = true;
-  } catch (_) {
-    if (hasLoadedClientConfig) return;
-  }
-  if (seq !== configRequestSeq) return;
-  clientConfig = nextConfig;
-  if (fetchedConfig) hasLoadedClientConfig = true;
-  const languageChanged = ui.setAvailableLanguages(clientConfig.langs);
-  await ui.loadTranslations(ui.currentLanguage());
-  if (seq !== configRequestSeq) return;
-  if (languageChanged) {
-    ui.applyLanguage();
-  }
-
-  if (clientConfig.remoteData !== remoteDataUrl) {
-    remoteDataUrl = clientConfig.remoteData;
-    remoteDataLoaded = false;
-  }
-
-  if (!clientConfig.remoteData) {
-    applyPageData(clientConfig);
-    return;
-  }
-
-  loadRemoteData(clientConfig.remoteData).then(remote => {
-    if (seq !== configRequestSeq) return;
-    if (remote) {
-      remoteDataLoaded = true;
-      applyPageData(remote);
-    } else if (!remoteDataLoaded) {
-      applyPageData(clientConfig);
-    }
-  });
+function requiredServerUpdate(version) {
+  const minimum = site.current.minServerVersion;
+  if (!minimum) return "";
+  const release = typeof version === "string" && /^(\d+\.\d+\.\d+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.exec(version);
+  if (!release) return minimum;
+  const order = release[1].localeCompare(minimum, "en", { numeric: true });
+  return order < 0 || (order === 0 && release[2]) ? minimum : "";
 }
 
 function loadServers() {
-  const normalized = clientConfig.servers.map(normalizeServerEntry).filter(Boolean);
-  baseServers = normalized.length > 0 ? normalized : fallbackServers;
+  const configured = serversByAddress(site.current.servers);
+  baseServers = configured.size ? [...configured.values()] : fallbackServers;
   loadServerMetaCache();
-  loadBookmarkedServers();
+  bookmarkedServers = serversByAddress(readJsonStorage(storageKeys.bookmarkedServers, []));
+  // Older clients kept only the most recently authenticated predefined server.
+  const lastCustom = readStorage(storageKeys.customApi);
+  const known = lastCustom && baseServers[findServer(baseServers, serverAddress(lastCustom))];
+  if (known) known.password = readStorage(storageKeys.customPassword);
   rebuildServers();
 }
 
 function renderServers() {
-  const { customApiEl, customPasswordEl, serverSelectEl } = ui.els;
-  customApiEl.value = readStorage(storageKeys.customApi);
-  customPasswordEl.value = readStorage(storageKeys.customPassword);
-  const fragment = document.createDocumentFragment();
-
-  servers.forEach((server, index) => {
-    const option = document.createElement("option");
-    option.value = String(index);
-    option.textContent = serverDisplayName(server);
-    fragment.appendChild(option);
-  });
-
-  const customOption = document.createElement("option");
-  customOption.value = "custom";
-  customOption.textContent = ui.tr("serverSelectCustomOption");
-  fragment.appendChild(customOption);
-  serverSelectEl.replaceChildren(fragment);
-
-  let saved = readStorage(storageKeys.server, "0") || "0";
-  if (saved !== "custom" && (!/^\d+$/.test(saved) || Number(saved) >= servers.length)) saved = "0";
-  serverSelectEl.value = saved;
-  ui.updateCustomVisibility();
+  ui.setServers(
+    servers.map(serverDisplayName),
+    selectedIndex,
+    baseServers.length,
+    selectServer,
+    removeBookmark,
+  );
 }
 
 function selectedServer() {
-  const { customApiEl, customPasswordEl, serverSelectEl } = ui.els;
-  if (serverSelectEl.value === "custom") {
-    return {
-      name: ui.tr("serverSelectCustomOption"),
-      description: ui.tr("customServerDescription"),
-      apiBase: customApiEl.value,
-      password: customPasswordEl.value
-    };
+  return servers[selectedIndex];
+}
+
+function selectServer(index, info) {
+  const server = servers[index];
+  if (!server || sourceRequestInFlight || restartInFlight || (index === selectedIndex && !info)) return;
+  const session = active;
+  const changed = index !== selectedIndex;
+  function select(info) {
+    infoPoll?.abort();
+    infoPoll = null;
+    selectedIndex = index;
+    writeStorage(storageKeys.server, currentServerKey());
+    streamMode = session?.mode || null;
+    renderServers();
+    if (info) {
+      applyServerInfo(server, ...info, changed);
+      deferInfoPoll();
+    }
+    else {
+      serverInfo = null;
+      setServerStatus("loading");
+      updateUrl();
+      void refreshServerInfo();
+    }
   }
-  return servers[Number(serverSelectEl.value)] || servers[0] || fallbackServers[0];
+  if (!session) return select(info);
+  return withRestart(async () => {
+    info ??= await fetchServerInfo(server);
+    if (active !== session) return;
+    select(info);
+    if (!changed) return;
+    if (session.mode === "video" && selectedVideoQuality()?.id !== session.videoQuality.id) {
+      streamer.stop();
+      reportError(ui.tr(serverVideoEnabled() ? "serverMissingPreset" : "serverAudioOnly"));
+      return;
+    }
+    await streamer.restartActiveWithCurrentSources();
+    if (!active) selectMode(null);
+  });
+}
+
+function removeBookmark(index) {
+  if (active || sourceRequestInFlight || restartInFlight || index < baseServers.length || !servers[index]) return;
+  const key = serverKey(servers[index]);
+  notifiedServerUpdates.delete(key);
+  delete serverMetaCache[key];
+  saveServerMetaCache();
+  bookmarkedServers.delete(serverAddress(servers[index].apiBase));
+  saveBookmarkedServers();
+  rebuildServers();
+  if (selectedIndex === index) selectServer(0);
+  else {
+    if (selectedIndex > index) selectedIndex--;
+    renderServers();
+  }
 }
 
 function serverConnectionReady() {
   return serverOnline;
 }
 
-function canRequestSelectedServer() {
-  return ui.els.serverSelectEl.value !== "custom" || customConnectRequested;
-}
-
-function setServerStatus(state, streams = 0, listeners = 0) {
+function setServerStatus(state, stats = null, ping = null) {
   serverOnline = state === "online";
-  if (!serverOnline) ui.setServerLinks("", "");
-  ui.setServerStatus(state, streams, listeners);
+  ui.setServerStatus(state, stats, ping);
+  const apiHost = hostName(selectedServer().apiBase, "https://").replace(/\.$/, "");
+  ui.setServerLinks(serverOnline && apiHost.endsWith(".vrcast.net"));
   ui.updateSourceControls();
 }
 
-function customServerEntry() {
-  const { customApiEl, customPasswordEl } = ui.els;
-  return normalizeServerEntry({
-    apiBase: customApiEl.value,
-    password: customPasswordEl.value
-  });
-}
-
-function saveSelectedServerValue() {
-  writeStorage(storageKeys.server, ui.els.serverSelectEl.value);
-}
-
-function applyServerInfo(info, targetKey = currentServerKey()) {
-  if (!info || typeof info !== "object" || targetKey !== currentServerKey()) return;
-
-  const selected = selectedServer();
-  const previous = serverMetaCache[targetKey] || {};
-  const rawRtspBase = typeof info.rtsp_base === "string"
-    ? info.rtsp_base
-    : typeof info.rtspBase === "string"
-      ? info.rtspBase
-      : "";
+function applyServerInfo(server, stats, ping, switching = false) {
+  const key = serverKey(server);
   const meta = {
-    name: typeof info.name === "string" ? info.name.trim() || previous.name || "" : previous.name || "",
-    description: typeof info.description === "string" ? info.description.trim() : previous.description || "",
-    rtspBase: safeRtspBaseForServer(selected, rawRtspBase) || safeRtspBaseForServer(selected, previous.rtspBase || ""),
-    policiesLink: safeHttpUrl(info.policies_link || info.policiesLink),
-    reportAbuseLink: safeHttpUrl(info.report_abuse_link || info.reportAbuseLink),
-    video: Boolean(info.video)
+    name: String(stats.name || hostLabel(server.apiBase)),
+    description: String(stats.description || ""),
+    rtspBase: safeRtspBaseForServer(server, stats.rtsp_base),
+    video: stats.video === true,
   };
-
-  serverInfo = { key: targetKey, ...meta };
-  serverMetaCache[targetKey] = meta;
-  saveServerMetaCache();
-  ui.setServerLinks(meta.policiesLink, meta.reportAbuseLink);
-
-  if (ui.els.serverSelectEl.value !== "custom") {
-    const index = Number(ui.els.serverSelectEl.value);
-    const server = servers[index];
-    if (server) {
-      if (meta.name) server.name = meta.name;
-      server.description = meta.description;
-      if (meta.rtspBase) server.rtspBase = meta.rtspBase;
-      ui.updateServerOption(index, server);
-    }
-  } else {
-    ui.updateCustomOption();
-  }
-
-  if (active && !meta.video && active.sources.video) {
-    streamer.removeVideoSource(active.sources.video);
-  }
-  ui.updateCustomVisibility();
-  ui.updateSourceControls();
-  updateUrl();
-}
-
-async function connectSelectedServer() {
-  saveSelectedServerValue();
-  setServerStatus("loading");
-  ui.updateCustomVisibility();
-  updateUrl();
-  return await refreshStats();
-}
-
-async function connectCustomServer() {
-  const entry = customServerEntry();
-  if (!entry) return false;
-  writeStorage(storageKeys.customApi, ui.els.customApiEl.value.trim());
-  writeStorage(storageKeys.customPassword, ui.els.customPasswordEl.value);
-  ui.els.serverSelectEl.value = "custom";
-  customConnectRequested = true;
-  ui.updateSourceControls();
-  if (!(await connectSelectedServer())) return false;
-  saveCustomServer(entry);
-  return true;
-}
-
-function saveCustomServer(entry) {
-  entry.rtspBase = serverRtspBase(entry);
-  const existing = servers.findIndex(server => sameServer(server, entry));
-
-  if (existing >= 0) {
-    servers[existing].password = entry.password;
-    const bookmarked = bookmarkedServers.find(server => sameServer(server, entry));
-    if (bookmarked) {
-      bookmarked.password = entry.password;
-      saveBookmarkedServers();
-    }
-    ui.els.serverSelectEl.value = String(existing);
-  } else {
-    bookmarkedServers.push(entry);
-    saveBookmarkedServers();
-    rebuildServers();
-    renderServers();
-    ui.els.serverSelectEl.value = String(servers.length - 1);
-  }
-
-  saveSelectedServerValue();
-  customConnectRequested = false;
-  ui.updateCustomVisibility();
-  ui.updateServerHint();
-  updateUrl();
-}
-
-function removeSelectedBookmarkedServer() {
-  const selectedIndex = Number(ui.els.serverSelectEl.value);
-  const bookmarkIndex = selectedIndex - baseServers.length;
-  if (!Number.isInteger(selectedIndex)
-      || bookmarkIndex < 0
-      || bookmarkIndex >= bookmarkedServers.length) {
-    return false;
-  }
-
-  if (active) streamer.stop();
-  const [removed] = bookmarkedServers.splice(bookmarkIndex, 1);
-  saveBookmarkedServers();
-  if (removed) {
-    delete serverMetaCache[serverKey(removed)];
+  if (Object.keys(meta).some((k) => meta[k] !== serverMetaCache[key]?.[k])) {
+    serverMetaCache[key] = meta;
     saveServerMetaCache();
+    renderServers();
   }
+  serverInfo = { key, ...meta };
+  if (!active && !sourceRequestInFlight && streamMode === "video" && !meta.video) streamMode = null;
+  if (switching || (!active && !sourceRequestInFlight))
+    setVideoQualities(meta.video ? stats.video_qualities : [], active?.videoQuality?.id);
+  setServerStatus("online", stats, ping);
+  updateUrl();
+  const minimum = requiredServerUpdate(stats.version);
+  if (!minimum) notifiedServerUpdates.delete(key);
+  else if (notifiedServerUpdates.get(key) !== minimum) {
+    notifiedServerUpdates.set(key, minimum);
+    reportError(ui.tr("serverUpdateNotice").replace("{version}", minimum));
+  }
+}
+
+class ServerPasswordError extends Error {}
+
+async function fetchServerInfo(server, signal = AbortSignal.timeout(10000)) {
+  const start = performance.now();
+  const credentials = server.password && btoa(Array.from(
+    textEncoder.encode(":" + server.password), byte => String.fromCharCode(byte)
+  ).join(""));
+  const response = await fetch(apiUrlFor(server, "info"), {
+    cache: "no-store",
+    credentials: "omit",
+    redirect: "error",
+    headers: credentials ? { Authorization: "Basic " + credentials } : undefined,
+    signal,
+  });
+  if (response.status === 401) throw new ServerPasswordError(ui.tr("invalidServerPassword"));
+  if (!response.ok) throw new Error("HTTP " + response.status);
+  const stats = await response.json();
+  if (!isRecord(stats) || typeof stats.rtsp_base !== "string" || !("audio_streams" in stats))
+    throw new Error(ui.tr("invalidServer"));
+  return [stats, Math.round(performance.now() - start)];
+}
+
+async function connectCustomServer(address, password, stillOpen) {
+  const apiBase = serverAddress(address);
+  if (!apiBase) throw new Error(ui.tr("invalidServer"));
+  const entry = normalizeServerEntry({ apiBase, password });
+  const [stats, ping] = await fetchServerInfo(entry);
+  if (!stillOpen() || sourceRequestInFlight || restartInFlight) return;
+  bookmarkedServers.set(apiBase, entry);
+  saveBookmarkedServers();
   rebuildServers();
-  serverInfo = null;
-  writeStorage(storageKeys.server, "0");
-  renderServers();
-  connectSelectedServer();
-  return true;
+  await selectServer(findServer(servers, apiBase), [stats, ping]);
+}
+
+function takeLinkParams() {
+  const params = new URLSearchParams(location.hash.slice(1));
+  if (!params.has("server") && !params.has("lang")) return null;
+  history.replaceState(history.state, "", location.href.split("#")[0]);
+  return params;
+}
+
+function handleServerLink(params) {
+  if (!params?.has("server") || active || sourceRequestInFlight || restartInFlight) return;
+  const address = serverAddress(params.get("server"));
+  if (!address) {
+    reportError(ui.tr("invalidServer"));
+    return;
+  }
+  const index = findServer(servers, address);
+  if (index < 0) {
+    ui.openServerDialog(address, params.get("password") || "");
+    return;
+  }
+  ui.closeServerDialog();
+  if (index !== selectedIndex) {
+    selectServer(index);
+    return true; // Selecting a different server also refreshes its info.
+  }
 }
 
 function apiUrlFor(server, path) {
-  const base = normalizeBase(server.apiBase, location.protocol === "https:" ? "https://" : "http://");
+  const base = serverKey(server);
   if (!base) throw new Error("API server is not configured.");
   return new URL(String(path).replace(/^\/+/, ""), base + "/");
 }
 
 function wsUrlForCode(code, server = selectedServer()) {
-  const url = apiUrlFor(server, `ingest?code=${encodeURIComponent(code)}`);
+  const url = apiUrlFor(server, `stream?code=${encodeURIComponent(code)}`);
   if (server.password) url.searchParams.set("password", server.password);
   if (url.protocol === "https:") url.protocol = "wss:";
   else if (url.protocol === "http:") url.protocol = "ws:";
@@ -671,75 +576,62 @@ function wsUrlForCode(code, server = selectedServer()) {
 
 function mediaUrl(hash) {
   const base = normalizeBase(serverRtspBase(selectedServer()), "rtspt://");
-  return base ? `${base}/${hash}` : "";
+  return base ? `${base}/${hash}${(active?.mode || streamMode) === "audio" ? "/audio" : ""}` : "";
 }
 
 async function updateUrl() {
-  const seq = ++streamUrlRequestSeq;
-  if (!streamCode) {
-    ui.setRtspUrl("");
-    return;
+  if (!streamCode) return ui.setRtspUrl("");
+  const pending = streamHash ??= streamHashHex(streamCode);
+  try {
+    const hash = await pending;
+    if (pending === streamHash) ui.setRtspUrl(mediaUrl(hash));
+  } catch (error) {
+    if (pending === streamHash) {
+      streamHash = null;
+      reportError(error);
+    }
   }
-  const hash = await streamHashHex(streamCode);
-  if (seq === streamUrlRequestSeq) ui.setRtspUrl(mediaUrl(hash));
 }
 
-function bindHintEvents(element, show, hide) {
-  element.addEventListener("mouseenter", show);
-  element.addEventListener("mouseleave", hide);
-  element.addEventListener("focusin", show);
-  element.addEventListener("focusout", hide);
+function selectMode(mode) {
+  if (
+    active ||
+    (mode && (sourceRequestInFlight || restartInFlight || !serverOnline || (mode === "video" && !serverVideoEnabled())))
+  )
+    return false;
+  streamMode = mode;
+  if (mode) loadEncoderMode(mode);
+  ui.updateSourceControls();
+  updateUrl();
+  return true;
 }
 
-function loadEncoderMode() {
-  let saved = readStorage(storageKeys.encoderMode, "native192") || "native192";
-  if (saved === "wasm190") saved = "wasm192";
-  if (!encoderModes[saved]) saved = "native192";
-  ui.els.encoderModeEl.value = saved;
-  ui.updateSelectDisplay(ui.els.encoderModeEl);
+function loadEncoderMode(mode) {
+  const saved = readStorage(storageKeys[mode + "Encoder"]);
+  const select = ui.els.encoderModeEl;
+  const available = Array.from(select.options).filter(option => !option.disabled);
+  select.value = (available.find(option => option.value === saved) || available[0]).value;
 }
 
 function selectedEncoderMode() {
   return encoderModes[ui.els.encoderModeEl.value] || encoderModes.native192;
 }
 
-function selectedEncoderModeKey() {
-  return ui.els.encoderModeEl.value;
-}
-
-function normalizeVideoQuality(value, index) {
-  const match = typeof value === "string"
-    ? value.trim().match(/^(\d+)x(\d+)\*(\d+)\/(\d+)$/i)
-    : null;
+function normalizeVideoQuality(value) {
+  const match = typeof value === "string" ? value.trim().match(/^(\d+)x(\d+)\*(\d+)\/(\d+)$/i) : null;
   if (!match) return null;
-  const width = Number(match[1]);
-  const height = Number(match[2]);
-  const fps = Number(match[3]);
-  const bitrateKbps = Number(match[4]);
-  if (!Number.isInteger(width) || width < 1 || width > 65535
-      || !Number.isInteger(height) || height < 1 || height > 65535
-      || !Number.isInteger(fps) || fps < 1 || fps > 65535
-      || !Number.isInteger(bitrateKbps) || bitrateKbps < 1 || bitrateKbps > 4294967295) {
-    return null;
-  }
+  const [, w, h, rate, kbps] = match;
+  const width = Number(w), height = Number(h), fps = Number(rate), bitrateKbps = Number(kbps);
+  if (!width || width > 65535 || !height || height > 65535 || !fps || fps > 65535 ||
+      !bitrateKbps || bitrateKbps > 4294967295) return null;
   return {
     id: `${width}x${height}*${fps}/${bitrateKbps}`,
-    index,
+    label: `${width}×${height} · ${fps} FPS · ${bitrateKbps} kbps`,
     width,
     height,
     fps,
-    bitrateKbps,
-    bitrate: bitrateKbps * 1000
+    bitrate: bitrateKbps * 1000,
   };
-}
-
-function applyVideoQuality(quality) {
-  if (!quality) return;
-  config.videoWidth = quality.width;
-  config.videoHeight = quality.height;
-  config.videoFps = quality.fps;
-  config.videoBitrate = quality.bitrate;
-  app.ui?.setVideoPreviewAspectRatio(quality.width, quality.height);
 }
 
 function savedVideoQuality() {
@@ -756,327 +648,207 @@ function saveVideoQuality(id) {
   writeJsonStorage(storageKeys.videoQuality, byServer);
 }
 
-function setVideoQualities(values, enabled) {
+function setVideoQualities(values, preferredId) {
   const seen = new Set();
   const next = [];
   const count = Array.isArray(values) ? Math.min(values.length, 32) : 0;
   for (let index = 0; index < count; index++) {
-    const quality = normalizeVideoQuality(values[index], index);
+    const previous = videoQualities[index];
+    const quality = previous && previous.id === values[index] ? previous : normalizeVideoQuality(values[index]);
     if (!quality || seen.has(quality.id)) continue;
     seen.add(quality.id);
     next.push(quality);
   }
-  if (enabled && next.length === 0) {
-    next.push(normalizeVideoQuality("1280x720*30/2000", 0));
-  }
   const saved = savedVideoQuality();
-  const selected = next.find(quality => quality.id === saved) || next[0] || null;
-  const unchanged = next.length === videoQualities.length
-    && next.every((quality, index) => quality.id === videoQualities[index].id);
+  const selected = (preferredId && next.find((quality) => quality.id === preferredId))
+    || next.find((quality) => quality.id === saved) || next[0] || null;
+  const unchanged =
+    next.length === videoQualities.length &&
+    next.every((quality, index) => quality.id === videoQualities[index].id);
   const selectedId = selected?.id || "";
   videoQualities = next;
-  if (selected && (selected.width !== config.videoWidth
-      || selected.height !== config.videoHeight
-      || selected.fps !== config.videoFps
-      || selected.bitrate !== config.videoBitrate)) {
-    applyVideoQuality(selected);
-  }
   if (saved !== selectedId) saveVideoQuality(selectedId);
   if (!unchanged || ui.els.videoQualityEl.value !== selectedId) {
     ui.setVideoQualities(next, selectedId);
   }
-  return selected;
 }
 
 function selectedVideoQuality() {
-  const selected = videoQualities.find(quality => quality.id === ui.els.videoQualityEl.value);
+  const selected = videoQualities.find((quality) => quality.id === ui.els.videoQualityEl.value);
   return selected || videoQualities[0] || null;
 }
 
-async function nativeEncoderSupported() {
-  if (!window.Worker) return false;
-  const mode = encoderModes.native192;
-  return await new Promise(resolve => {
-    const worker = new Worker(aacWorkerUrl, { type: "module" });
-    let done = false;
-    const finish = supported => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      try { worker.postMessage({ type: "close" }); } catch (_) {}
-      worker.terminate();
-      resolve(supported);
-    };
-    const timer = setTimeout(() => finish(false), 4500);
-    worker.onmessage = event => {
-      const message = event.data;
-      if (message.type === "ready") finish(message.name === "Native WebCodecs AAC");
-      else if (message.type === "error") finish(false);
-    };
-    worker.onerror = () => finish(false);
-    worker.postMessage({
-      type: "init",
-      sampleRate: config.sampleRate,
-      channels: config.channels,
-      bitrate: mode.bitrate,
-      expectedAacConfigHex: config.expectedAacConfigHex,
-      nativeAacBitrates: mode.nativeAacBitrates,
-      preferNative: true,
-      allowWasmFallback: false
-    });
-  });
+function scheduleInfoPoll() {
+  clearTimeout(infoTimer);
+  if (!document.hidden && !infoPoll)
+    infoTimer = setTimeout(refreshServerInfo, Math.max(0, nextInfoPoll - performance.now()));
 }
 
-async function selectWasmWhenNativeUnsupported() {
-  nativeAacAvailable = await nativeEncoderSupported();
-  ui.setNativeAacAvailable(nativeAacAvailable);
+function deferInfoPoll() {
+  nextInfoPoll = performance.now() + config.statsRefreshMs;
+  scheduleInfoPoll();
 }
 
-async function refreshStats() {
-  if (!canRequestSelectedServer()) return false;
+async function refreshServerInfo() {
+  if (infoPoll) return;
+  if (restartInFlight) return deferInfoPoll();
+  const poll = new AbortController();
+  infoPoll = poll;
+  const timeout = setTimeout(() => poll.abort(), 10000);
   const server = selectedServer();
-  const key = serverKey(server);
   try {
-    const response = await fetch(apiUrlFor(server, "stats"), { cache: "no-store" });
-    if (!response.ok) throw new Error(`stats ${response.status}`);
-    const stats = await response.json();
-    if (key !== currentServerKey()) return false;
-    applyServerInfo(stats, key);
-    if (Array.isArray(stats.video_qualities)) {
-      setVideoQualities(stats.video_qualities, Boolean(stats.video));
+    const [stats, ping] = await fetchServerInfo(server, poll.signal);
+    if (infoPoll === poll) applyServerInfo(server, stats, ping);
+  } catch (error) {
+    if (infoPoll !== poll) return;
+    if (error instanceof ServerPasswordError) {
+      serverInfo = null;
+      const key = serverKey(server);
+      if (serverMetaCache[key]) {
+        delete serverMetaCache[key];
+        saveServerMetaCache();
+        renderServers();
+      }
+      if (!active && !sourceRequestInFlight && videoQualities.length) {
+        videoQualities = [];
+        ui.setVideoQualities([], "");
+      }
+      void updateUrl();
     }
-    setServerStatus("online", Number(stats.active_streams) || 0, Number(stats.active_listeners) || 0);
-    return true;
-  } catch (_) {
-    if (key === currentServerKey()) setServerStatus("offline");
-    return false;
+    setServerStatus("offline");
+  } finally {
+    clearTimeout(timeout);
+    if (infoPoll === poll) {
+      infoPoll = null;
+      deferInfoPoll();
+    }
   }
 }
 
-function listenerCountFromMessage(message) {
-  const value = Number(message.listeners);
-  return Number.isInteger(value) && value >= 0 ? value : null;
-}
-
-function handleStreamerMessage(event, key, setStreamListeners, receiveHello) {
-  if (typeof event.data !== "string") return;
-  let message = null;
-  try {
-    message = JSON.parse(event.data);
-  } catch (_) {
-    return;
-  }
-
-  if (message.type === "hello") {
-    applyServerInfo(message, key);
-    const quality = setVideoQualities(message.video_qualities, Boolean(message.video));
-    const listeners = listenerCountFromMessage(message);
-    if (listeners !== null) setStreamListeners(listeners);
-    receiveHello(message, quality);
-  } else if (message.type === "listeners") {
-    const listeners = listenerCountFromMessage(message);
-    if (listeners !== null) setStreamListeners(listeners);
-  }
-}
-
-function waitForOpen(ws) {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("WebSocket open timeout")), 10000);
-    ws.onopen = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    ws.onerror = () => {
-      clearTimeout(timer);
-      reject(new Error("WebSocket connection failed"));
-    };
-    ws.onclose = () => {
-      clearTimeout(timer);
-      reject(new Error("WebSocket closed before streaming started"));
-    };
-  });
-}
-
-async function copyUrl() {
-  const url = ui.els.rtspUrlEl.value;
-  if (!url) return;
-  try {
-    if (!navigator.clipboard) throw new Error("Clipboard API is unavailable.");
-    await navigator.clipboard.writeText(url);
-  } catch (_) {
-    ui.els.rtspUrlEl.focus();
-    ui.els.rtspUrlEl.select();
-    document.execCommand("copy");
-    ui.els.rtspUrlEl.setSelectionRange(url.length, url.length);
-  }
-  ui.setRtspHint(ui.tr("streamUrlCopiedHint"));
-  ui.showRtspHint();
-  ui.resetCopiedHint();
-}
-
-async function newLink() {
-  if (sourceRequestInFlight || linkRestartInFlight || encoderSwapInFlight) return;
-  linkRestartInFlight = true;
+async function withRestart(action) {
+  if (sourceRequestInFlight || restartInFlight) return;
+  restartInFlight = true;
   ui.updateSourceControls();
   try {
+    await action();
+  } catch (error) {
+    reportError(error);
+  } finally {
+    restartInFlight = false;
+    ui.updateSourceControls();
+  }
+}
+
+function newLink() {
+  if (!serverOnline) return;
+  return withRestart(async () => {
     rotateCode();
     await updateUrl();
     await streamer.restartActiveWithCurrentSources();
-  } finally {
-    linkRestartInFlight = false;
-    ui.updateSourceControls();
-  }
+  });
 }
 
 function bindEvents() {
-  const els = ui.els;
-  els.rtspUrlEl.onclick = copyUrl;
-  bindHintEvents(els.rtspUrlEl, ui.showRtspHint, ui.hideRtspHint);
-  els.newLinkBtn.onclick = newLink;
-  els.micBtn.onclick = () => streamer.start("mic");
-  els.displayAudioBtn.onclick = () => streamer.start("screen");
-  els.displayVideoBtn.onclick = () => streamer.start("video");
-  els.stopBtn.onclick = streamer.stop;
-
-  for (const [button, kind] of [[els.displayAudioBtn, "screen"], [els.displayVideoBtn, "video"]]) {
-    bindHintEvents(button, () => ui.showSystemSourceHint(kind), ui.hideSystemSourceHint);
-  }
-
-  bindHintEvents(els.streamInfoWrapEl, ui.showStreamInfoHint, ui.hideStreamInfoHint);
-
-  els.micDeviceEl.onchange = () => {
-    ui.saveMicDeviceSelection();
-    if (active) streamer.addOrReplaceSource("mic");
+  const { encoderModeEl, videoQualityEl } = ui.els;
+  ui.bind({ connectCustomServer, newLink });
+  encoderModeEl.onchange = () => {
+    if (streamMode && !active && !sourceRequestInFlight)
+      writeStorage(storageKeys[streamMode + "Encoder"], encoderModeEl.value);
   };
-
-  els.serverSelectEl.onchange = () => {
-    if (active) streamer.stop();
-    if (els.serverSelectEl.value === "custom") {
-      customConnectRequested = false;
-      saveSelectedServerValue();
-      setServerStatus("loading");
-      ui.updateCustomVisibility();
-      ui.updateSourceControls();
-      updateUrl();
-      return;
-    }
-    connectSelectedServer();
+  videoQualityEl.onchange = () => {
+    if (active || sourceRequestInFlight) return;
+    const quality = selectedVideoQuality();
+    if (quality) saveVideoQuality(quality.id);
   };
-  els.serverSelectEl.addEventListener("contextmenu", event => {
-    if (!removeSelectedBookmarkedServer()) return;
-    event.preventDefault();
-  });
-
-  els.customServerFormEl.onsubmit = event => {
-    event.preventDefault();
-    connectCustomServer();
-  };
-  els.customApiEl.addEventListener("input", () => {
-    customConnectRequested = false;
-    writeStorage(storageKeys.customApi, els.customApiEl.value);
-    setServerStatus("loading");
-    ui.updateCustomOption();
-    ui.updateServerHint();
-    ui.updateSourceControls();
-  });
-  els.customPasswordEl.addEventListener("input", () => {
-    customConnectRequested = false;
-    writeStorage(storageKeys.customPassword, els.customPasswordEl.value);
-    setServerStatus("loading");
-    ui.updateSourceControls();
-  });
-
-  els.encoderModeEl.onchange = async () => {
-    const session = active;
-    const previousMode = session && session.encoderModeKey;
-    writeStorage(storageKeys.encoderMode, els.encoderModeEl.value);
-    if (!session) return;
-    if (sourceRequestInFlight || linkRestartInFlight || encoderSwapInFlight) {
-      els.encoderModeEl.value = previousMode;
-      writeStorage(storageKeys.encoderMode, previousMode);
-      ui.updateSelectDisplay(els.encoderModeEl);
-      return;
-    }
-    encoderSwapInFlight = true;
-    ui.updateSourceControls();
-    try {
-      const info = await streamer.replaceAudioEncoder();
-      if (active === session && info) ui.updateStreamStatus(info);
-    } catch (error) {
-      console.error("AAC encoder swap failed:", error);
-      if (active === session) {
-        els.encoderModeEl.value = session.encoderModeKey;
-        writeStorage(storageKeys.encoderMode, session.encoderModeKey);
-        ui.updateSelectDisplay(els.encoderModeEl);
-      }
-    } finally {
-      encoderSwapInFlight = false;
-      ui.updateSourceControls();
-    }
-  };
-
-  els.videoQualityEl.onchange = async () => {
-    const previous = videoQualities.find(quality =>
-      quality.width === config.videoWidth
-      && quality.height === config.videoHeight
-      && quality.fps === config.videoFps
-      && quality.bitrate === config.videoBitrate
-    ) || null;
-    const next = videoQualities.find(quality => quality.id === els.videoQualityEl.value);
-    if (!next || next === previous) return;
-    els.videoQualityEl.disabled = true;
-    try {
-      await streamer.setVideoQuality(next);
-      saveVideoQuality(next.id);
-    } catch (error) {
-      if (previous) {
-        els.videoQualityEl.value = previous.id;
-        ui.updateSelectDisplay(els.videoQualityEl);
-      }
-      console.error("Video quality change failed:", error);
-      alert(`Video quality change failed: ${error.message || error}`);
-    } finally {
-      els.videoQualityEl.disabled = false;
-    }
-  };
-
-  els.languageSelectEl.onchange = async () => {
-    await ui.loadTranslations(els.languageSelectEl.value);
-    ui.setLanguage(els.languageSelectEl.value);
-    ui.applyLanguage();
-    ui.refreshMicDevices().catch(() => {});
-  };
-
   document.addEventListener("visibilitychange", streamer.refreshScreenWakeLock);
-  window.addEventListener("resize", () => {
-    ui.fitRtspUrlText();
-    ui.positionHints();
-  });
-  window.addEventListener("scroll", ui.positionHints, { passive: true });
-  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
-    navigator.mediaDevices.addEventListener("devicechange", () => {
-      ui.refreshMicDevices().catch(() => {});
-    });
+  navigator.mediaDevices?.addEventListener("devicechange", ui.refreshDevices);
+}
+
+// Site-wide content is independent of the selected streaming server.
+function createSiteConfig(ui) {
+  let current = { langs: { en: "English" }, servers: [], remoteData: {} };
+  let receivedConfig = false;
+  let loading = false;
+
+  async function fetchJson(address) {
+    const url = new URL(address, location.href);
+    url.searchParams.set("t", String(Date.now()));
+    const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(10000) });
+    if (!response.ok) throw new Error(`${url.pathname} ${response.status}`);
+    return response.json();
   }
+
+  async function loadFeed(url, apply) {
+    if (!url) return;
+    let payload;
+    try { payload = await fetchJson(url); }
+    catch { return; } // Keep the last good response.
+    apply(payload);
+  }
+
+  async function refresh() {
+    if (loading) return;
+    loading = true;
+    try {
+      let data;
+      try { data = await fetchJson("config.json"); }
+      catch { /* An unavailable config must not stop MOTD polling. */ }
+      if (data && typeof data === "object" && !Array.isArray(data)) {
+        const feed = key => typeof data.remoteData?.[key] === "string" ? data.remoteData[key].trim() : "";
+        const remoteData = { motd: feed("motd"), patrons: feed("patrons") };
+        if (remoteData.motd !== current.remoteData.motd) ui.setMotdPayload(null);
+        current = {
+          minServerVersion: typeof data.minServerVersion === "string" && /^\d+\.\d+\.\d+$/.test(data.minServerVersion)
+            ? data.minServerVersion : "",
+          langs: data.langs,
+          servers: Array.isArray(data.servers) ? data.servers : [],
+          remoteData,
+        };
+        if (!receivedConfig) void loadFeed(remoteData.patrons, ui.setPatronsPayload);
+        receivedConfig = true;
+      }
+      const { motd } = current.remoteData;
+      void loadFeed(motd, payload => {
+        if (motd === current.remoteData.motd) ui.setMotdPayload(payload);
+      });
+      await ui.setAvailableLanguages(current.langs);
+    } finally {
+      loading = false;
+    }
+  }
+
+  return { refresh, get current() { return current; } };
 }
 
 async function init() {
-  resetStorageIfVersionChanged();
+  const initialLink = takeLinkParams();
+  initializeStorage();
   streamCode = loadCode();
-  await loadClientConfig();
-  await ui.loadLanguage();
-  ui.applyLanguage();
+  const nativeAac = streamer.supportsNativeAac(encoderModes.native192);
+  await site.refresh();
+  await ui.loadLanguage(initialLink?.get("lang"));
   loadServers();
+  const saved = readStorage(storageKeys.server);
+  selectedIndex =
+    /^\d+$/.test(saved) && servers[Number(saved)]
+      ? Number(saved)
+      : Math.max(0, findServer(servers, serverAddress(saved)));
   renderServers();
-  loadEncoderMode();
-  await selectWasmWhenNativeUnsupported();
-  try { await ui.refreshMicDevices(ui.savedMicDeviceId()); } catch (_) {}
+  bindEvents();
+  ui.setNativeAacAvailable(await nativeAac);
   ui.setStreamingControls(false);
   updateUrl();
-  refreshStats();
-  setInterval(loadClientConfig, config.configRefreshMs);
-  setInterval(refreshStats, config.statsRefreshMs);
-  bindEvents();
+  function followHash() {
+    const params = takeLinkParams();
+    if (params?.has("lang")) void ui.setLanguage(params.get("lang"));
+    return handleServerLink(params);
+  }
+  window.addEventListener("hashchange", followHash);
+  if (!(location.hash ? followHash() : handleServerLink(initialLink))) void refreshServerInfo();
+  void ui.refreshDevices();
+
+  setInterval(site.refresh, config.configRefreshMs);
+  document.addEventListener("visibilitychange", scheduleInfoPoll);
 }
 
-init().catch(error => console.error("Client initialization failed:", error));
+init().catch(reportError);

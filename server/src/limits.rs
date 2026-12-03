@@ -2,12 +2,13 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     net::IpAddr,
     sync::{Arc, atomic::Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use super::{AppState, Config};
+use super::AppState;
 
 const MAX_IP_LIMIT_ENTRIES: usize = 8192;
+const HTTP_WINDOW: Duration = Duration::from_secs(60);
 
 struct IpLimitEntry {
     window_started: Instant,
@@ -30,21 +31,20 @@ impl IpLimitTable {
         }
     }
 
-    fn prune_if_due(&mut self, now: Instant, config: &Config) {
-        if now.duration_since(self.last_pruned) < config.http_rate_limit_window {
+    fn prune_if_due(&mut self, now: Instant) {
+        if now.duration_since(self.last_pruned) < HTTP_WINDOW {
             return;
         }
         self.last_pruned = now;
-        let idle_timeout = config.http_rate_limit_window.saturating_mul(2);
         self.entries.retain(|_, entry| {
             entry.streamers != 0
                 || entry.listeners != 0
-                || now.duration_since(entry.last_seen) < idle_timeout
+                || now.duration_since(entry.last_seen) < HTTP_WINDOW * 2
         });
     }
 
-    fn entry(&mut self, ip: IpAddr, now: Instant, config: &Config) -> Option<&mut IpLimitEntry> {
-        self.prune_if_due(now, config);
+    fn entry(&mut self, ip: IpAddr, now: Instant) -> Option<&mut IpLimitEntry> {
+        self.prune_if_due(now);
         let can_insert = self.entries.len() < MAX_IP_LIMIT_ENTRIES;
         match self.entries.entry(ip) {
             Entry::Occupied(entry) => Some(entry.into_mut()),
@@ -125,7 +125,8 @@ impl TokenBucket {
 }
 
 pub(crate) fn allow_http_request(state: &Arc<AppState>, ip: IpAddr) -> bool {
-    if state.config.max_http_requests_per_ip == 0 {
+    let limit = state.config.max_http_requests_per_ip_per_minute;
+    if limit == 0 {
         return true;
     }
 
@@ -134,16 +135,16 @@ pub(crate) fn allow_http_request(state: &Arc<AppState>, ip: IpAddr) -> bool {
         .ip_limits
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(entry) = table.entry(ip, now, &state.config) else {
+    let Some(entry) = table.entry(ip, now) else {
         return false;
     };
-    if now.duration_since(entry.window_started) >= state.config.http_rate_limit_window {
+    if now.duration_since(entry.window_started) >= HTTP_WINDOW {
         entry.window_started = now;
         entry.request_count = 0;
     }
 
     entry.last_seen = now;
-    if entry.request_count >= state.config.max_http_requests_per_ip {
+    if entry.request_count >= limit {
         return false;
     }
 
@@ -237,7 +238,7 @@ fn try_acquire_ip(
         .ip_limits
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(entry) = table.entry(ip, now, &state.config) else {
+    let Some(entry) = table.entry(ip, now) else {
         return Err(table_full_error);
     };
     entry.last_seen = now;
