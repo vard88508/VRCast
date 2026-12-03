@@ -7,7 +7,8 @@ const AUDIO_BYTES_PER_SECOND = 48000;
 export function openPublisher(url, settings, { onListeners, onFailure, tr }) {
   const ws = new WebSocket(url);
   let accepted = false, ended = false;
-  let congestedAt = null, onPressure = null, needKeyframe = false;
+  let drainTimer = null, lastQueued = 0, lastProgressAt = 0;
+  let onPressure = null, needKeyframe = false;
   let audioBudget = AUDIO_BYTES_PER_SECOND, budgetAt = performance.now();
   let resolveReady, rejectReady;
   const ready = new Promise((resolve, reject) => {
@@ -16,10 +17,16 @@ export function openPublisher(url, settings, { onListeners, onFailure, tr }) {
   });
   const timer = setTimeout(() => fail(new Error("Stream connection timeout.")), 10000);
 
+  function stopDrainCheck() {
+    clearInterval(drainTimer);
+    drainTimer = null;
+  }
+
   function fail(error) {
     if (ended) return;
     ended = true;
     clearTimeout(timer);
+    stopDrainCheck();
     if (accepted) onFailure(error);
     else rejectReady(error);
   }
@@ -52,20 +59,27 @@ export function openPublisher(url, settings, { onListeners, onFailure, tr }) {
     catch (error) { fail(error); return false; }
   }
 
-  function writable(now) {
+  function writable(now = performance.now()) {
     if (ended || !accepted || ws.readyState !== WebSocket.OPEN) return false;
     const queued = ws.bufferedAmount;
-    if (congestedAt === null && queued > HIGH_WATER_BYTES) {
-      congestedAt = now;
+    if (drainTimer === null) {
+      if (queued <= HIGH_WATER_BYTES) return true;
+      lastQueued = queued;
+      lastProgressAt = now;
+      // Pausing the video worker can leave no incoming packets to trigger a drain check.
+      drainTimer = setInterval(writable, 250);
       needKeyframe = true;
       onPressure?.(true);
-    } else if (congestedAt !== null && queued <= LOW_WATER_BYTES) {
-      congestedAt = null;
+    } else if (queued <= LOW_WATER_BYTES) {
+      stopDrainCheck();
       onPressure?.(false);
+      return true;
+    } else if (queued < lastQueued) {
+      lastQueued = queued;
+      lastProgressAt = now;
+    } else if (now - lastProgressAt >= STALL_MS) {
+      fail(new Error(`Network upload stalled: ${Math.ceil(queued / 1024)} KiB queued with no progress for ${STALL_MS / 1000}s.`));
     }
-    if (congestedAt === null) return true;
-    if (now - congestedAt >= STALL_MS)
-      fail(new Error(`Network upload stalled with ${Math.ceil(queued / 1024)} KB queued.`));
     return false;
   }
 
@@ -73,10 +87,10 @@ export function openPublisher(url, settings, { onListeners, onFailure, tr }) {
     ready,
     get open() { return accepted && !ended && ws.readyState === WebSocket.OPEN; },
     get bufferedAmount() { return ws.bufferedAmount; },
-    get congested() { return congestedAt !== null; },
+    get congested() { return drainTimer !== null; },
     watchVideoPressure(handler) {
       onPressure = handler;
-      if (congestedAt !== null) handler(true);
+      if (drainTimer !== null) handler(true);
       return () => { if (onPressure === handler) onPressure = null; };
     },
     sendAudio(packet) {
@@ -97,6 +111,7 @@ export function openPublisher(url, settings, { onListeners, onFailure, tr }) {
     close(code = 1000, reason = "stop") {
       if (!accepted && !ended) fail(new Error("Stream connection cancelled."));
       ended = true;
+      stopDrainCheck();
       onPressure = ws.onopen = ws.onmessage = ws.onclose = null;
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close(code, reason);
     },
