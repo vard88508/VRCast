@@ -606,8 +606,6 @@ input { color: inherit; }
 .session-panel { display: flex; flex-direction: column; gap: var(--space-sm); min-width: 0; min-height: 0; }
 .mixer {
   --channel-unit: 2.25rem;
-  /* The same long edge in either orientation; leave the page gutters free on phones. */
-  --channel-length: min(24.5rem, calc(100vw - 2 * var(--gutter)));
   flex: 1;
   align-self: center;
   display: grid;
@@ -628,7 +626,7 @@ input { color: inherit; }
 .audio-channels:empty, .empty-video:has(+ .mixer-channel) { display: none; }
 .stream-main[data-mode="audio"] .mixer-video { display: none; }
 .stream-main[data-mode="audio"] .mixer-audio {
-  width: var(--channel-length);
+  width: min(100%, 32rem);
   align-self: stretch;
   align-content: safe center;
 }
@@ -1084,7 +1082,7 @@ input { color: inherit; }
 .vertical-mix .channel-mono { width: var(--control-height); padding: 0; font-size: 0.6875rem; }
 .vertical-mix .channel-mono:lang(ja) { font-size: 0.55rem; }
 .mixer-channel.audio-strip {
-  height: var(--channel-length);
+  height: min(24.5rem, calc(100vw - 2 * var(--gutter)));
   grid-template: repeat(3, var(--control-height)) minmax(0, 1fr) / repeat(2, var(--control-height));
   grid-template-areas: "icon close" "mute gain" "mono gain" "name gain";
   width: calc(2 * var(--control-height) + 3 * var(--space-sm));
