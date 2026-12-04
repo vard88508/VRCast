@@ -50,22 +50,6 @@ export function createStreamer(app) {
     return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
   }
 
-  async function requestMedia(promise, message) {
-    let abandoned = false;
-    promise.then(
-      (stream) => {
-        if (abandoned) stopMediaStream(stream);
-      },
-      () => {},
-    );
-    try {
-      return await withTimeout(promise, 45000, message);
-    } catch (error) {
-      abandoned = true;
-      throw error;
-    }
-  }
-
   function isDisplayMediaConstraintError(error) {
     const name = error && error.name ? error.name : "";
     const message = error && error.message ? error.message : String(error || "");
@@ -380,8 +364,9 @@ export function createStreamer(app) {
 
   async function requestSource(kind, options, quality) {
     if (isFile(kind)) return openFileSource(kind, options, quality);
-    const request = isDevice(kind) ? captureDevice(kind, quality, options.deviceId) : captureDisplay(kind, quality);
-    const stream = await requestMedia(request, "Timed out waiting for source selection.");
+    const stream = isDevice(kind)
+      ? await captureDevice(kind, quality, options.deviceId)
+      : await captureDisplay(kind, quality);
     if (kind === "screen") removeVideoTracks(stream);
     if (!(isVideo(kind) ? stream.getVideoTracks() : stream.getAudioTracks()).length) {
       stopMediaStream(stream);
