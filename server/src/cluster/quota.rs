@@ -11,6 +11,11 @@ pub(crate) enum Claim {
     Viewer(Arc<str>, StreamMode),
 }
 
+pub(crate) enum ReservationError {
+    DuplicatePublisher,
+    Rejected,
+}
+
 #[derive(Default)]
 pub(super) struct Book {
     pub claims: HashMap<u64, Claim>,
@@ -91,17 +96,18 @@ impl Book {
 }
 
 impl Core {
-    pub(super) fn allowed(&self, claim: &Claim, cfg: &Config) -> bool {
+    pub(super) fn check_claim(&self, claim: &Claim, cfg: &Config) -> Result<(), ReservationError> {
         let books = || std::iter::once(&self.local).chain(self.links.values().map(|p| &p.book));
         let count = |n: usize, limit| limit_allows(limit, n);
-        match claim {
+        let allowed = match claim {
             Claim::Publisher(key, ip) => {
-                books().all(|b| !b.pub_ids.contains_key(key))
-                    && count(
-                        books().map(|b| b.publishers + b.sockets).sum(),
-                        cfg.max_connections,
-                    )
-                    && count(books().map(|b| b.publishers).sum(), cfg.max_streamers)
+                if books().any(|b| b.pub_ids.contains_key(key)) {
+                    return Err(ReservationError::DuplicatePublisher);
+                }
+                count(
+                    books().map(|b| b.publishers + b.sockets).sum(),
+                    cfg.max_connections,
+                ) && count(books().map(|b| b.publishers).sum(), cfg.max_streamers)
                     && count(
                         books().filter_map(|b| b.publisher_ips.get(ip)).sum(),
                         cfg.max_streamers_per_ip,
@@ -123,7 +129,8 @@ impl Core {
                         cfg.max_listeners_per_stream,
                     )
             }
-        }
+        };
+        allowed.then_some(()).ok_or(ReservationError::Rejected)
     }
 }
 
@@ -296,14 +303,18 @@ impl Cluster {
         }
         true
     }
-    pub(crate) async fn reserve(&self, state: &Arc<AppState>, claim: Claim) -> Result<Lease, ()> {
+    pub(crate) async fn reserve(
+        &self,
+        state: &Arc<AppState>,
+        claim: Claim,
+    ) -> Result<Lease, ReservationError> {
         let (lease, answer) = {
             let mut core = self.core.lock().unwrap();
-            if !core.allowed(&claim, &state.config) {
-                return Err(());
-            }
-            let id = core.admission_id().ok_or(())?;
-            core.local.insert(id, claim.clone()).map_err(|_| ())?;
+            core.check_claim(&claim, &state.config)?;
+            let id = core.admission_id().ok_or(ReservationError::Rejected)?;
+            core.local
+                .insert(id, claim.clone())
+                .map_err(|_| ReservationError::Rejected)?;
             let answer = core.ask(id, Message::Claim(id, claim));
             (
                 Lease {
@@ -314,7 +325,7 @@ impl Cluster {
             )
         };
         if !approved(answer).await {
-            return Err(());
+            return Err(ReservationError::Rejected);
         }
         Ok(lease)
     }

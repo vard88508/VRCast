@@ -185,12 +185,7 @@ async fn two_node_cluster() {
         })
         .await
         .unwrap();
-        assert!(
-            !test_stream_connect(nodes[edge].1, &code, "")
-                .await
-                .0
-                .contains("101")
-        );
+        expect_duplicate_publisher(nodes[edge].1, &code).await;
         let uri = format!("rtsp://{}/{key}", nodes[edge].2);
         let mut viewers = Vec::new();
         let channel = nodes[origin]

@@ -282,6 +282,17 @@ async fn start_test_stream(socket: &mut TestSocket, config: &str) -> serde_json:
     ready
 }
 
+async fn expect_duplicate_publisher(address: SocketAddr, code: &str) {
+    let (status, mut socket) = test_stream_connect(address, code, "").await;
+    assert!(status.starts_with("HTTP/1.1 101"), "{status}");
+    send_ws(&mut socket, 1, br#"{"mode":"audio"}"#).await;
+    let (opcode, body) = recv_ws(&mut socket).await;
+    assert_eq!(opcode, 8);
+    assert_eq!(&body[..2], &4409_u16.to_be_bytes());
+    assert_eq!(&body[2..], b"A stream with this ID is already active.");
+    send_ws(&mut socket, 8, &body).await;
+}
+
 async fn http_get(address: SocketAddr, path: &str) -> (String, String) {
     http_request(address, "GET", path, "").await
 }
@@ -545,8 +556,8 @@ async fn stream_start_and_close_update_counts_and_release_reservation() {
             (mode == StreamMode::Video).then_some(700_000)
         );
         assert_eq!(state.streams.counter(mode).load(Ordering::Acquire), 1);
-        let (status, _) = test_stream_connect(address, &code, "").await;
-        assert!(status.starts_with("HTTP/1.1 409"));
+        expect_duplicate_publisher(address, &code).await;
+        assert_eq!(state.streams.counter(mode).load(Ordering::Acquire), 1);
         send_ws(&mut socket, 8, &1000_u16.to_be_bytes()).await;
         assert_eq!(recv_ws(&mut socket).await.0, 8);
         drop(socket);

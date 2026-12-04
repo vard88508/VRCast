@@ -4,7 +4,7 @@ mod transport;
 
 use super::*;
 use quota::{Book, Pending, Window};
-pub(super) use quota::{Claim, Lease};
+pub(super) use quota::{Claim, Lease, ReservationError};
 use std::{collections::BTreeMap, io};
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -427,7 +427,7 @@ impl Cluster {
                 self.catalog_revision.send_replace(());
             }
             Message::Claim(id, claim) => {
-                let allowed = !denied && core.allowed(&claim, &state.config);
+                let allowed = !denied && core.check_claim(&claim, &state.config).is_ok();
                 let link = core.links.get_mut(&i).unwrap();
                 let ok = allowed && link.book.insert(id, claim).is_ok();
                 link.send(Arc::new(Message::Ack(id, ok)));

@@ -50,6 +50,7 @@ export function openPublisher(url, settings, { onListeners, onFailure, tr }) {
     resolveReady(limit);
   };
   ws.onclose = ({ code, reason }) => {
+    if (code === 4409) return fail(new Error(tr("streamIdInUse")));
     const detail = reason || (code === 1006 ? tr("abnormalCloseHint") : "");
     fail(new Error(`Streamer connection closed (${code}).${detail ? " " + detail : ""}`));
   };

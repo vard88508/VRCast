@@ -36,6 +36,7 @@ use super::{
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_START_BYTES: usize = 512;
+const STREAM_ID_IN_USE: u16 = 4409;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -171,6 +172,37 @@ fn publisher_block_reason(state: &AppState, key: &str, ip: IpAddr) -> Option<&'s
     }
 }
 
+// Browsers hide HTTP upgrade errors. Report a confirmed duplicate on the socket
+// without registering another publisher or releasing admission limits early.
+fn reject_duplicate(
+    ws: WebSocketUpgrade,
+    ip_guard: Option<StreamerIpGuard>,
+    connection_guard: ConnectionGuard,
+) -> Response {
+    ws.read_buffer_size(MAX_START_BYTES)
+        .max_message_size(MAX_START_BYTES)
+        .max_frame_size(MAX_START_BYTES)
+        .on_upgrade(move |mut socket| async move {
+            let _guards = (ip_guard, connection_guard);
+            let _ = timeout(Duration::from_secs(2), async {
+                let close = CloseFrame {
+                    code: STREAM_ID_IN_USE,
+                    reason: "A stream with this ID is already active.".into(),
+                };
+                if socket.send(Message::Close(Some(close))).await.is_ok() {
+                    // The client's start message may cross our Close frame.
+                    while let Some(Ok(message)) = socket.recv().await {
+                        if matches!(message, Message::Close(_)) {
+                            break;
+                        }
+                    }
+                }
+            })
+            .await;
+        })
+        .into_response()
+}
+
 pub(crate) async fn stream_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
@@ -228,6 +260,9 @@ pub(crate) async fn stream_ws(
             .await
         {
             Ok(lease) => Some(lease),
+            Err(super::cluster::ReservationError::DuplicatePublisher) => {
+                return reject_duplicate(ws, ip_guard, connection_guard);
+            }
             Err(_) => {
                 return text_response(
                     StatusCode::CONFLICT,
@@ -246,10 +281,7 @@ pub(crate) async fn stream_ws(
             .is_ok()
     });
     if !reserved {
-        return text_response(
-            StatusCode::CONFLICT,
-            "stream already has an active streamer\n",
-        );
+        return reject_duplicate(ws, ip_guard, connection_guard);
     }
     if state
         .active_streamers

@@ -7,6 +7,7 @@
   "customServerConnectButton": "接続",
   "streamUrlCopiedHint": "コピーしました",
   "errorTitle": "エラー",
+  "streamIdInUse": "このIDの配信はすでに開始されています。",
   "copy": "コピー",
   "copyManually": "自動コピーできません。テキストを選択して手動でコピーしてください。",
   "abnormalCloseHint": "切断理由を受信できませんでした。表示された UTC 時刻のサーバーログを確認してください。",
