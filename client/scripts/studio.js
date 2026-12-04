@@ -578,7 +578,7 @@ function createStreamStats(app, tr) {
     return `[${title}]\n${lines.join("\n")}`;
   }
 
-  function audioStatsSection(info) {
+  function audioStatsSection(info, session) {
     const lines = [`Encoder: ${info.name}`];
     if (info.detail) lines.push(`Configuration: ${info.detail}`);
     if (Number.isFinite(info.encodedKbps)) {
@@ -590,6 +590,7 @@ function createStreamStats(app, tr) {
         `Encoder queue: ${info.queue} frames`,
         `Dropped to stay live: ${info.dropped || 0} frames`,
         `Encoded frames: ${info.encodedFrames}`,
+        `Packets sent to WebSocket: ${session.audioPacketsSent}`,
       );
     }
     return statsSection("AUDIO", lines);
@@ -629,7 +630,7 @@ function createStreamStats(app, tr) {
       `Browser tab: ${browserState}`,
       `WebSocket queue: ${(session.transport.bufferedAmount / 1024).toFixed(0)} KB`,
     ]);
-    const sections = [general, audioStatsSection(info)];
+    const sections = [general, audioStatsSection(info, session)];
     if (video) sections.push(videoStatsSection(video, videoQuality));
     return sections.join("\n\n");
   }

@@ -328,6 +328,7 @@ export function createStreamer(app) {
     if (!session || app.active !== session) return;
     if (audioTimestampIsStale(session, sourceTimestamp) || !session.transport.sendAudio(packet))
       session.encoder.recordDrop();
+    else session.audioPacketsSent++;
   }
 
   function encodeAudioBlock(session, buffer, timestampSamples) {
@@ -574,6 +575,7 @@ export function createStreamer(app) {
         encoderMode,
         encoder,
         audioClockSamples: Math.round(audioContext.currentTime * config.sampleRate),
+        audioPacketsSent: 0,
         video: null,
         mixer,
         captureNode,

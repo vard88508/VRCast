@@ -7,6 +7,9 @@ let bitrate = 320000;
 let expectedAacConfigHex = "1190";
 let nativeEncoder = null;
 let nativeS16Scratch = null;
+let nativeCaptureTimes = null;
+let nativeBlockCount = 0;
+let nativeBlockFrames = 0;
 
 let module = null;
 let ctx = 0;
@@ -167,6 +170,8 @@ function float32ToS16View(buffer) {
 
 async function initNative() {
   const { config, label } = await selectNativeAacConfig();
+  // 32 capture blocks cover ~680 ms, longer than the 500 ms live packet budget.
+  nativeCaptureTimes = new Float64Array(32);
   let configHex = "";
   const encoder = new AudioEncoder({
     output(chunk, metadata) {
@@ -174,7 +179,10 @@ async function initNative() {
       const description = metadata && metadata.decoderConfig && metadata.decoderConfig.description;
       if (description) configHex = bytesToHex(new Uint8Array(description));
 
-      const rtpTimestamp = Math.round((chunk.timestamp * sampleRate) / 1000000) >>> 0;
+      const sample = Math.round(chunk.timestamp * sampleRate / 1000000);
+      const block = Math.floor(sample / nativeBlockFrames);
+      if (block < 0 || block >= nativeBlockCount || nativeBlockCount - block > nativeCaptureTimes.length) return;
+      const rtpTimestamp = (nativeCaptureTimes[block % nativeCaptureTimes.length] + sample % nativeBlockFrames) >>> 0;
       const packet = createMediaPacket(chunk.byteLength, rtpTimestamp);
       chunk.copyTo(packet.subarray(MEDIA_FRAME_HEADER_BYTES));
       try {
@@ -213,15 +221,21 @@ async function initNative() {
 function encodeNative(pcm, timestampSamples) {
   if (!nativeEncoder) throw new Error("Native AAC encoder is not initialized.");
   const frameCount = pcm.byteLength / Float32Array.BYTES_PER_ELEMENT / channels;
+  nativeBlockFrames ||= frameCount;
+  if (!frameCount || frameCount !== nativeBlockFrames) throw new Error("Unexpected native AAC input block size.");
   const audioData = new AudioData({
     format: "s16",
     sampleRate,
     numberOfFrames: frameCount,
     numberOfChannels: channels,
-    timestamp: Math.round((timestampSamples * 1000000) / sampleRate),
+    // Platform AAC encoders can ignore gaps. Give them a contiguous clock and
+    // map their output back to the capture block, not to the time of delivery.
+    timestamp: Math.round(nativeBlockCount * frameCount * 1000000 / sampleRate),
     data: float32ToS16View(pcm),
   });
   try {
+    nativeCaptureTimes[nativeBlockCount % nativeCaptureTimes.length] = timestampSamples;
+    nativeBlockCount++;
     nativeEncoder.encode(audioData);
   } finally {
     audioData.close();
