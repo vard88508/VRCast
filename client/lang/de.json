@@ -7,6 +7,7 @@
   "customServerConnectButton": "Verbinden",
   "streamUrlCopiedHint": "Kopiert!",
   "errorTitle": "Fehler",
+  "streamIdInUse": "Ein Stream mit dieser ID ist bereits aktiv.",
   "copy": "Kopieren",
   "copyManually": "Automatisches Kopieren ist nicht verfügbar. Markiere den Text und kopiere ihn manuell.",
   "abnormalCloseHint": "Kein Grund für das Schließen erhalten. Prüfe das Serverlog zum angezeigten UTC-Zeitpunkt.",
