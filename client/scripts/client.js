@@ -491,7 +491,7 @@ function applyServerInfo(server, stats, ping, switching = false) {
     saveServerMetaCache();
     renderServers();
   }
-  serverInfo = { key, ...meta };
+  serverInfo = { key, ...meta, videoQp: parseVideoQp(stats.video_qp) };
   if (!active && !sourceRequestInFlight && streamMode === "video" && !meta.video) streamMode = null;
   if (switching || (!active && !sourceRequestInFlight))
     setVideoQualities(meta.video ? stats.video_qualities : [], active?.videoQuality?.id);
@@ -679,9 +679,24 @@ function setVideoQualities(values, preferredId) {
   }
 }
 
+function parseVideoQp(value) {
+  if (!isRecord(value)) return null;
+  const { start, range } = value;
+  const valid = n => Number.isInteger(n) && n >= 0 && n <= 51;
+  if (start !== undefined && !valid(start)) return null;
+  if (range !== undefined) {
+    if (!Array.isArray(range) || range.length !== 2) return null;
+    const [min, max] = range;
+    if (!valid(min) || !valid(max) || min > max) return null;
+    if (start !== undefined && (start < min || start > max)) return null;
+  }
+  return start !== undefined || range !== undefined ? { start, range } : null;
+}
+
 function selectedVideoQuality() {
-  const selected = videoQualities.find((quality) => quality.id === ui.els.videoQualityEl.value);
-  return selected || videoQualities[0] || null;
+  const selected = videoQualities.find((quality) => quality.id === ui.els.videoQualityEl.value) || videoQualities[0];
+  const qp = currentServerInfo()?.videoQp;
+  return selected && qp ? { ...selected, qp } : selected || null;
 }
 
 function scheduleInfoPoll() {

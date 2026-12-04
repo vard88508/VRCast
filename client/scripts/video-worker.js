@@ -6,9 +6,8 @@ const SOURCE_BUFFER_FRAMES = 2;
 const AUDIO_CLOCK_GRACE_MS = 100;
 const AUDIO_CLOCK_KEYFRAME_GAP_MS = 1000;
 const BITRATE_HEADROOM = 0.85;
-const MIN_QUANTIZER = 18;
-const MAX_QUANTIZER = 51;
-const INITIAL_QUANTIZER = 28;
+const DEFAULT_QP_RANGE = [18, 51];
+const DEFAULT_QP_START = 28;
 const KEYFRAME_RETRY_US = 250000;
 const QUANTIZER_RECOVERY_STEP = 2;
 const QUANTIZER_BLOCK_MS = 15000;
@@ -20,7 +19,7 @@ class VideoRateControl {
   minQuantizer = 0; // Zero means no temporary block.
   blockedUntil = 0;
 
-  reset(bitrate, frameRate, now) {
+  reset(bitrate, frameRate, now, qp) {
     this.budget = Math.floor(bitrate * BITRATE_HEADROOM);
     // A bit allowance, not a media queue. Leave room below the server's burst limit.
     this.capacity = Math.max(this.budget * 0.5, this.budget / frameRate);
@@ -29,8 +28,9 @@ class VideoRateControl {
     this.adjustedAt = now;
     this.smoothedBitrate = this.budget;
     this.blockedUntil = 0;
-    this.blockedMinimum(now);
-    this.quantizer = Math.max(MIN_QUANTIZER, INITIAL_QUANTIZER, this.minQuantizer);
+    this.minQuantizer = 0;
+    [this.qpMin, this.qpMax] = qp?.range ?? DEFAULT_QP_RANGE;
+    this.quantizer = Math.min(this.qpMax, Math.max(this.qpMin, qp?.start ?? DEFAULT_QP_START));
     this.adjustments = 0;
     this.frameTimestamps.fill(-1);
     this.frameSlot = 0;
@@ -52,7 +52,7 @@ class VideoRateControl {
   }
 
   setQuantizer(value, now) {
-    const next = Math.max(MIN_QUANTIZER, this.minQuantizer, Math.min(MAX_QUANTIZER, value));
+    const next = Math.max(this.qpMin, this.minQuantizer, Math.min(this.qpMax, value));
     if (next === this.quantizer) return;
     this.quantizer = next;
     this.adjustedAt = now;
@@ -62,7 +62,7 @@ class VideoRateControl {
   blockFrame(timestamp, step, now) {
     const slot = this.frameTimestamps.indexOf(timestamp);
     const frameQuantizer = slot < 0 ? this.quantizer : this.frameQuantizers[slot];
-    this.minQuantizer = Math.max(this.blockedMinimum(now), Math.min(MAX_QUANTIZER, frameQuantizer + step));
+    this.minQuantizer = Math.max(this.blockedMinimum(now), Math.min(this.qpMax, frameQuantizer + step));
     this.blockedUntil = now + QUANTIZER_BLOCK_MS;
     this.setQuantizer(this.quantizer, now);
   }
@@ -84,7 +84,7 @@ class VideoRateControl {
     const nextQuantizer = this.quantizer - QUANTIZER_RECOVERY_STEP;
     if (
       canImprove &&
-      nextQuantizer >= Math.max(MIN_QUANTIZER, this.minQuantizer) &&
+      nextQuantizer >= Math.max(this.qpMin, this.minQuantizer) &&
       now - this.adjustedAt >= 1000 &&
       Math.max(actualBitrate, this.smoothedBitrate) < this.budget * 0.75
     ) {
@@ -585,9 +585,9 @@ async function assertEncoderSupport(config) {
   }
 }
 
-function resetRateControl() {
+function resetRateControl(qp) {
   const now = performance.now();
-  rateControl.reset(bitrateLimit, fps, now);
+  rateControl.reset(bitrateLimit, fps, now, qp);
   lastStatsAt = now;
   lastSubmitted = submitted;
   lastEncoded = encoded;
@@ -650,7 +650,7 @@ async function init(message) {
   repeatedFrames = 0;
   encodedBytes = 0;
   outputPath = "placeholder";
-  resetRateControl();
+  resetRateControl(message.qp);
   avcHeader = null;
   forceNextKeyframe = true;
   placeholderImageUrl = message.placeholderUrl || "";

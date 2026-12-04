@@ -149,7 +149,7 @@ export async function openVideoPublisher(session, source, createCanvas, onFailur
       const canvas = output.transferControlToOffscreen();
       worker.postMessage({
         type: "init", canvas, maxFrameBytes: session.maxFrameBytes,
-        fps: quality.fps, bitrate: quality.bitrate, audioSampleRate: session.audioContext.sampleRate,
+        fps: quality.fps, bitrate: quality.bitrate, qp: quality.qp, audioSampleRate: session.audioContext.sampleRate,
         audioClockSamples: session.audioClockSamples, placeholderUrl,
       }, [canvas]);
     });

@@ -58,6 +58,39 @@ impl Serialize for VideoQuality {
     }
 }
 
+#[derive(Clone, Copy, Serialize)]
+pub(super) struct VideoQp {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    range: Option<[u8; 2]>,
+}
+
+impl VideoQp {
+    fn from_config(values: &ConfigValues) -> ConfigResult<Option<Self>> {
+        let parse = |s: &str| s.trim().parse::<u8>().ok().filter(|v| *v <= 51);
+        let start = match values.get("VIDEO_QP_START", "").trim() {
+            "" => None,
+            s => Some(parse(s).ok_or("VIDEO_QP_START must be an integer from 0 to 51")?),
+        };
+        let range = match values.get("VIDEO_QP_RANGE", "").trim() {
+            "" => None,
+            s => Some(
+                s.split_once('-')
+                    .and_then(|(a, b)| Some([parse(a)?, parse(b)?]))
+                    .filter(|[min, max]| min <= max)
+                    .ok_or("VIDEO_QP_RANGE must be min-max with 0 <= min <= max <= 51")?,
+            ),
+        };
+        if let (Some(qp), Some([min, max])) = (start, range)
+            && !(min..=max).contains(&qp)
+        {
+            return Err("VIDEO_QP_START must be inside VIDEO_QP_RANGE".into());
+        }
+        Ok((start.is_some() || range.is_some()).then_some(Self { start, range }))
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Config {
     pub cluster: Option<super::cluster::Settings>,
@@ -72,6 +105,7 @@ pub(super) struct Config {
     pub tls_cert_path: Option<String>,
     pub tls_key_path: Option<String>,
     pub video_qualities: Vec<VideoQuality>,
+    pub video_qp: Option<VideoQp>,
     pub max_h264_frame_bytes: usize,
     pub video_ingest_burst_secs: usize,
     pub max_connections: usize,
@@ -121,6 +155,7 @@ impl Config {
             return Err("TRUST_LOOPBACK_PROXY requires a loopback BIND_ADDR".into());
         }
 
+        let video = values.boolean("VIDEO", true);
         Ok(Self {
             cluster: match values
                 .get("CLUSTER_MODE", "false")
@@ -149,12 +184,17 @@ impl Config {
             rtsp_public_base: normalize_public_base(values.get("RTSP_PUBLIC_BASE", ""), "rtspt://"),
             tls_cert_path,
             tls_key_path,
-            video_qualities: if values.boolean("VIDEO", true) {
+            video_qualities: if video {
                 parse_video_qualities(
                     values.get("AVAILABLE_VIDEO_QUALITY", DEFAULT_VIDEO_QUALITIES),
                 )?
             } else {
                 Vec::new()
+            },
+            video_qp: if video {
+                VideoQp::from_config(&values)?
+            } else {
+                None
             },
             max_h264_frame_bytes: values.bounded_usize(
                 "MAX_H264_FRAME_BYTES",

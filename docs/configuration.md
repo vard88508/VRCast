@@ -47,8 +47,12 @@ Only set what you want to change. The server reads files from its **working dire
 | --- | --- |
 | `VIDEO` | Allow video publishing. Default: `true`. With `false`, the server accepts only audio and ignores the preset list. |
 | `AVAILABLE_VIDEO_QUALITY` | Comma-separated presets, each `widthxheight*fps/bitrate` (video bitrate in kbps). The selected preset sets the sustained video ingest limit. Defaults below. |
+| `VIDEO_QP_START` | Optional starting H.264 quantizer, e.g. `26`. Empty: the client starts at `28`. The client clamps the start to its effective range; if both settings are specified, the start must be inside the range. |
+| `VIDEO_QP_RANGE` | Optional inclusive `min-max`, e.g. `22-44`, within `0-51`. Empty: the client uses `18-51`. Lower QP means higher quality and usually more traffic. |
 | `MAX_H264_FRAME_BYTES` | Maximum size of **one** encoded H.264 frame, including parameter sets but not the transport header. Default: `524288` (512 KiB); maximum: `8388608` (8 MiB). |
 | `VIDEO_INGEST_BURST_SECS` | Seconds of video byte/frame allowance available for short bursts. Does not raise the sustained rate or create a playback queue. Default: `2`; valid range: `1` to `60`. |
+
+QP settings apply to all video presets on this server at stream start. They do not change the server's bitrate or frame-size limits. Leave both empty to use client defaults; audio-only servers ignore them.
 
 Default preset list, ready to paste:
 

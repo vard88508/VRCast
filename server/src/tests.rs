@@ -141,6 +141,58 @@ fn video_preset_validation_only_applies_to_video_servers() {
     }
 }
 
+#[tokio::test]
+async fn info_advertises_only_configured_video_qp_overrides() {
+    use serde_json::json;
+    let dir = ConfigTestDir::new();
+    let load = |video: &str, start: &str, range: &str| {
+        Config::from_sources(
+            &dir.0,
+            [
+                ("VIDEO".into(), video.into()),
+                ("VIDEO_QP_START".into(), start.into()),
+                ("VIDEO_QP_RANGE".into(), range.into()),
+            ],
+        )
+    };
+    for (video, start, range, expected) in [
+        ("true", "", "", None),
+        ("true", "0", "", Some(json!({"start": 0}))),
+        ("true", "", "40-51", Some(json!({"range": [40,51]}))),
+        (
+            "true",
+            "26",
+            "22-44",
+            Some(json!({"start": 26, "range": [22,44]})),
+        ),
+        (
+            "true",
+            "51",
+            "51-51",
+            Some(json!({"start": 51, "range": [51,51]})),
+        ),
+        ("false", "invalid", "invalid", None),
+    ] {
+        let (addr, server) = test_http_server(test_state(load(video, start, range).unwrap())).await;
+        let (headers, body) = http_get(addr, "/info").await;
+        assert!(headers.starts_with("HTTP/1.1 200"));
+        let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(info.get("video_qp"), expected.as_ref());
+        server.abort();
+    }
+    for (start, range) in [
+        ("-1", ""),
+        ("52", ""),
+        ("2.5", ""),
+        ("", "8"),
+        ("", "51-18"),
+        ("", "18-52"),
+        ("17", "18-40"),
+    ] {
+        assert!(load("true", start, range).is_err(), "{start} / {range}");
+    }
+}
+
 #[test]
 fn config_accepts_example_quotes_comments_crlf_and_utf8_bom() {
     let directory = ConfigTestDir::new();
@@ -1001,6 +1053,7 @@ fn test_config() -> Config {
         tls_cert_path: None,
         tls_key_path: None,
         video_qualities: parse_video_qualities(DEFAULT_VIDEO_QUALITIES).unwrap(),
+        video_qp: None,
         max_h264_frame_bytes: H264_DEFAULT_MAX_ACCESS_UNIT_BYTES,
         video_ingest_burst_secs: DEFAULT_TOKEN_BUCKET_BURST_SECS,
         max_connections: 0,

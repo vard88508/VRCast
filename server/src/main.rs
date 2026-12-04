@@ -531,6 +531,8 @@ struct ServerInfo<'a> {
     rtsp_base: String,
     video: bool,
     video_qualities: &'a [VideoQuality],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    video_qp: Option<config::VideoQp>,
     audio_streams: usize,
     video_streams: usize,
     audio_listeners: usize,
@@ -603,6 +605,7 @@ async fn server_info(State(state): State<Arc<AppState>>, uri: Uri, headers: Head
         rtsp_base: public_rtsp_base(&state.config, &uri, &headers),
         video: state.config.video_enabled(),
         video_qualities: &state.config.video_qualities,
+        video_qp: state.config.video_qp,
         audio_streams: state.streams.audio.load(Ordering::Acquire) + remote[0],
         video_streams: state.streams.video.load(Ordering::Acquire) + remote[1],
         audio_listeners: state.listeners.audio.load(Ordering::Acquire) + remote[2],
