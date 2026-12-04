@@ -25,6 +25,72 @@ Choose **one** HTTPS setup before starting:
 - **VRCast handles TLS:** set `TLS_CERT_PATH` to your full certificate chain and `TLS_KEY_PATH` to the matching private key. The `vrcast` user needs read access to both and traversal access to their directories; do not make the key world-readable. Open TCP **443** and **554**.
 - **Your proxy handles TLS:** set `BIND_ADDR=127.0.0.1:8080`, `TLS_CERT_PATH=none`, `TLS_KEY_PATH=none` and `TRUST_LOOPBACK_PROXY=true`. Use the [proxy example](install-docker.md#use-an-existing-https-proxy). Keep TCP **554** open for players.
 
+### Option A: Native TLS with an external certificate
+ 
+Save your certificate chain as `/opt/vrcast/fullchain.pem` and your private key as `/opt/vrcast/privkey.pem`.
+Then set owner and permissions:
+ 
+```sh
+sudo chown root:vrcast /opt/vrcast/fullchain.pem /opt/vrcast/privkey.pem
+sudo chmod 0644 /opt/vrcast/fullchain.pem
+sudo chmod 0640 /opt/vrcast/privkey.pem
+```
+ 
+The private key stays owned by root and is read-only for the service. Then set in `/opt/vrcast/VRCast.conf`:
+ 
+```ini
+TLS_CERT_PATH=/opt/vrcast/fullchain.pem
+TLS_KEY_PATH=/opt/vrcast/privkey.pem
+```
+ 
+After every renewal, replace both files, check their owner and permissions, and restart the service.
+
+### Option B: Let's Encrypt with Certbot
+
+First [install and configure Certbot](https://certbot.eff.org/) and issue a certificate for your domain or IP address. This example uses `example.com`.
+ 
+A deploy hook can then copy the certificate files automatically. Create `/etc/letsencrypt/renewal-hooks/deploy/restart-vrcast.sh` with `sudoedit` and set `LINEAGE` to your certificate directory:
+ 
+```sh
+#!/usr/bin/env bash
+set -euo pipefail
+ 
+LINEAGE=/etc/letsencrypt/live/example.com
+DEST=/opt/vrcast
+ 
+# Deploy hooks run for every renewed certificate; only handle ours.
+# The variable is empty when the script is run manually.
+if [[ -n "${RENEWED_LINEAGE:-}" && "$RENEWED_LINEAGE" != "$LINEAGE" ]]; then
+    exit 0
+fi
+ 
+install -m 0644 -o root -g vrcast "$LINEAGE/fullchain.pem" "$DEST/fullchain.pem.new"
+install -m 0640 -o root -g vrcast "$LINEAGE/privkey.pem" "$DEST/privkey.pem.new"
+mv -f "$DEST/fullchain.pem.new" "$DEST/fullchain.pem"
+mv -f "$DEST/privkey.pem.new" "$DEST/privkey.pem"
+ 
+# Skipped during first-time setup, before the service is running.
+if systemctl is-active --quiet VRCast.service; then
+    systemctl restart VRCast.service
+fi
+```
+ 
+Make it executable and run it once to copy the current certificate:
+ 
+```sh
+sudo chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/restart-vrcast.sh
+sudo /etc/letsencrypt/renewal-hooks/deploy/restart-vrcast.sh
+```
+ 
+Then set in `/opt/vrcast/VRCast.conf`:
+ 
+```ini
+TLS_CERT_PATH=/opt/vrcast/fullchain.pem
+TLS_KEY_PATH=/opt/vrcast/privkey.pem
+```
+
+## Create and start the service
+
 Create `/etc/systemd/system/VRCast.service` with `sudoedit`:
 
 ```ini
