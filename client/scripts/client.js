@@ -254,17 +254,23 @@ function hostName(value, defaultProtocol) {
 }
 
 function isLoopbackHost(host) {
-  return host === "localhost" || host === "[::1]" || host.startsWith("127.");
-}
-
-function isLoopbackBase(value, defaultProtocol) {
-  return isLoopbackHost(hostName(value, defaultProtocol));
+  return /^localhost\.?$/i.test(host) || host === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(host);
 }
 
 function safeRtspBaseForServer(server, value) {
   const base = normalizeBase(value, "rtspt://").replace(/^rtsp:\/\//i, "rtspt://");
   if (!base) return "";
-  return !isLoopbackBase(server.apiBase, "https://") && isLoopbackBase(base, "rtspt://") ? "" : base;
+  try {
+    const url = new URL(base);
+    if (url.protocol !== "rtspt:" || !url.hostname) return "";
+    if (!isLoopbackHost(url.hostname)) return base;
+    const apiHost = hostName(server.apiBase, "https://");
+    if (!apiHost) return "";
+    if (isLoopbackHost(apiHost)) return base;
+    // Older servers behind a proxy may advertise loopback with the correct RTSP port.
+    url.hostname = apiHost;
+    return url.href;
+  } catch { return ""; }
 }
 
 function serverAddress(value) {
@@ -477,7 +483,7 @@ function applyServerInfo(server, stats, ping, switching = false) {
   const meta = {
     name: String(stats.name || hostLabel(server.apiBase)),
     description: String(stats.description || ""),
-    rtspBase: safeRtspBaseForServer(server, stats.rtsp_base),
+    rtspBase: safeRtspBaseForServer(server, stats.rtsp_base.trim() || server.rtspBase || hostName(server.apiBase, "https://")),
     video: stats.video === true,
   };
   if (Object.keys(meta).some((k) => meta[k] !== serverMetaCache[key]?.[k])) {

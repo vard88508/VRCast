@@ -39,7 +39,7 @@ Only set what you want to change. The server reads files from its **working dire
 | `TLS_KEY_PATH` | Matching PEM private key. Native default: `/etc/letsencrypt/live/example.com/privkey.pem`. To disable native TLS, set **both** paths to `none`. |
 | `TRUST_LOOPBACK_PROXY` | Trust `X-Real-IP` from a local reverse proxy for bans and per-IP limits. Requires a loopback `BIND_ADDR` and a proxy that overwrites this header. Default: `false`; bundled Compose: `true`. |
 | `RTSP_BIND_ADDR` | Player listen address. Default: `0.0.0.0:554`. |
-| `RTSP_PUBLIC_BASE` | Public playback base, e.g. `rtspt://play.example.com:8554`. Default: automatic (empty or `none`), using the API hostname and the RTSP port. Override if the public address differs. |
+| `RTSP_PUBLIC_BASE` | Leave empty (or `none`) to use the API hostname or IP and the port from `RTSP_BIND_ADDR`. Set e.g. `rtspt://play.example.com:8554` only if players use a different host or an externally mapped port. |
 
 ## Video
 

@@ -2,7 +2,7 @@ use axum::{
     Router,
     extract::{ConnectInfo, State},
     http::{
-        HeaderMap, HeaderValue, StatusCode,
+        HeaderMap, HeaderValue, StatusCode, Uri,
         header::{
             ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
             ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE, AUTHORIZATION, CACHE_CONTROL,
@@ -574,7 +574,7 @@ fn info_password_allowed(headers: &HeaderMap, config: &Config) -> bool {
     password_allowed(password, config)
 }
 
-async fn server_info(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn server_info(State(state): State<Arc<AppState>>, uri: Uri, headers: HeaderMap) -> Response {
     if !info_password_allowed(&headers, &state.config) {
         let mut response = text_response_with_cors(
             StatusCode::UNAUTHORIZED,
@@ -600,7 +600,7 @@ async fn server_info(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
         name: &state.config.server_name,
         version: env!("CARGO_PKG_VERSION"),
         description: &state.config.server_description,
-        rtsp_base: public_rtsp_base(&state.config, &headers),
+        rtsp_base: public_rtsp_base(&state.config, &uri, &headers),
         video: state.config.video_enabled(),
         video_qualities: &state.config.video_qualities,
         audio_streams: state.streams.audio.load(Ordering::Acquire) + remote[0],
@@ -866,15 +866,18 @@ fn text_response_with_cors(
     response
 }
 
-fn public_rtsp_base(config: &Config, headers: &HeaderMap) -> String {
+fn public_rtsp_base(config: &Config, uri: &Uri, headers: &HeaderMap) -> String {
     if let Some(base) = &config.rtsp_public_base {
         return base.clone();
     }
 
-    let host = headers
-        .get(HOST)
-        .and_then(|value| value.to_str().ok())
-        .and_then(rtsp_host_from_http_host)
+    // HTTP/2 carries :authority in the URI; HTTP/1.1 normally sends Host instead.
+    let authority = uri
+        .authority()
+        .cloned()
+        .or_else(|| headers.get(HOST)?.to_str().ok()?.parse().ok());
+    let host = authority
+        .map(|authority| authority.host().to_owned())
         .unwrap_or_else(|| default_rtsp_host(config.rtsp_bind_addr));
     let port = config.rtsp_bind_addr.port();
     if port == 554 {
@@ -882,18 +885,6 @@ fn public_rtsp_base(config: &Config, headers: &HeaderMap) -> String {
     } else {
         format!("rtspt://{host}:{port}")
     }
-}
-
-fn rtsp_host_from_http_host(value: &str) -> Option<String> {
-    let host = value.trim();
-    if host.is_empty() {
-        return None;
-    }
-    if host.starts_with('[') {
-        let end = host.find(']')?;
-        return Some(host[..=end].to_owned());
-    }
-    Some(host.split(':').next().unwrap_or(host).to_owned())
 }
 
 fn default_rtsp_host(bind_addr: SocketAddr) -> String {

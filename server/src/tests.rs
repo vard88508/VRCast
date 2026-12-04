@@ -411,6 +411,41 @@ async fn http_info_reports_configured_tracks_and_mode_counters() {
     }
 }
 
+#[test]
+fn playback_base_uses_the_api_host_but_not_its_port() {
+    let mut config = test_config();
+    config.rtsp_bind_addr = "0.0.0.0:8554".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    let uri: Uri = "https://eu.example:8443/info".parse().unwrap();
+    assert_eq!(
+        public_rtsp_base(&config, &uri, &headers),
+        "rtspt://eu.example:8554"
+    );
+    headers.insert(HOST, HeaderValue::from_static("[2001:db8::1]:8080"));
+    assert_eq!(
+        public_rtsp_base(&config, &uri, &headers),
+        "rtspt://eu.example:8554"
+    );
+
+    let path = Uri::from_static("/info");
+    assert_eq!(
+        public_rtsp_base(&config, &path, &headers),
+        "rtspt://[2001:db8::1]:8554"
+    );
+    config.rtsp_bind_addr.set_port(554);
+    headers.insert(HOST, HeaderValue::from_static("127.0.0.1:8080"));
+    assert_eq!(
+        public_rtsp_base(&config, &path, &headers),
+        "rtspt://127.0.0.1"
+    );
+
+    config.rtsp_public_base = Some("rtspt://play.example:9554/live".into());
+    assert_eq!(
+        public_rtsp_base(&config, &uri, &headers),
+        "rtspt://play.example:9554/live"
+    );
+}
+
 #[tokio::test]
 async fn private_server_info_requires_a_password_before_returning_metadata() {
     let mut config = test_config();
