@@ -36,7 +36,7 @@ const config = {
   framesPerChunk: 1024,
   expectedAacConfigHex: "1190",
   statsRefreshMs: 15000,
-  configRefreshMs: 60000,
+  motdRefreshMs: 60000,
   monitorOutputGain: 0.0001,
   systemCaptureSupported,
 };
@@ -64,6 +64,7 @@ let active = null;
 let streamMode = null;
 let streamCode = "";
 let baseServers = fallbackServers;
+let minServerVersion = "";
 let bookmarkedServers = new Map();
 let servers = fallbackServers;
 let serverMetaCache = Object.create(null);
@@ -118,7 +119,6 @@ const app = {
 };
 
 const ui = createUi(app);
-const site = createSiteConfig(ui);
 app.ui = ui;
 const streamer = createStreamer(app);
 app.streamer = streamer;
@@ -275,7 +275,7 @@ function safeRtspBaseForServer(server, value) {
 
 function serverAddress(value) {
   try {
-    const url = new URL(normalizeBase(value, location.protocol + "//"));
+    const url = new URL(normalizeBase(value, "https://"));
     if (/^https?:$/.test(url.protocol) && !url.username && !url.password && !/[?#]/.test(url.href))
       return url.href.replace(/\/+$/, "");
   } catch { /* Invalid addresses are never contacted. */ }
@@ -287,8 +287,7 @@ function findServer(list, address) {
 }
 
 function serverKey(server) {
-  const apiDefault = location.protocol === "https:" ? "https://" : "http://";
-  return normalizeBase(server.apiBase, apiDefault);
+  return serverAddress(server.apiBase);
 }
 
 function normalizeServerMeta(meta) {
@@ -377,7 +376,7 @@ function rebuildServers() {
 }
 
 function requiredServerUpdate(version) {
-  const minimum = site.current.minServerVersion;
+  const minimum = minServerVersion;
   if (!minimum) return "";
   const release = typeof version === "string" && /^(\d+\.\d+\.\d+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.exec(version);
   if (!release) return minimum;
@@ -385,8 +384,8 @@ function requiredServerUpdate(version) {
   return order < 0 || (order === 0 && release[2]) ? minimum : "";
 }
 
-function loadServers() {
-  const configured = serversByAddress(site.current.servers);
+function loadServers(entries) {
+  const configured = serversByAddress(entries);
   baseServers = configured.size ? [...configured.values()] : fallbackServers;
   loadServerMetaCache();
   bookmarkedServers = serversByAddress(readJsonStorage(storageKeys.bookmarkedServers, []));
@@ -786,59 +785,31 @@ function bindEvents() {
 }
 
 // Site-wide content is independent of the selected streaming server.
-function createSiteConfig(ui) {
-  let current = { langs: { en: "English" }, servers: [], remoteData: {} };
-  let receivedConfig = false;
-  let loading = false;
+async function fetchSiteJson(address) {
+  const url = new URL(address, location.href);
+  url.searchParams.set("t", String(Date.now()));
+  const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(10000) });
+  if (!response.ok) throw new Error(`${url.pathname} ${response.status}`);
+  return response.json();
+}
 
-  async function fetchJson(address) {
-    const url = new URL(address, location.href);
-    url.searchParams.set("t", String(Date.now()));
-    const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(10000) });
-    if (!response.ok) throw new Error(`${url.pathname} ${response.status}`);
-    return response.json();
-  }
-
-  async function loadFeed(url, apply) {
-    if (!url) return;
+function loadSiteFeeds(feeds) {
+  async function load(url, apply) {
     let payload;
-    try { payload = await fetchJson(url); }
+    try { payload = await fetchSiteJson(url); }
     catch { return; } // Keep the last good response.
     apply(payload);
   }
 
-  async function refresh() {
-    if (loading) return;
-    loading = true;
-    try {
-      let data;
-      try { data = await fetchJson("config.json"); }
-      catch { /* An unavailable config must not stop MOTD polling. */ }
-      if (data && typeof data === "object" && !Array.isArray(data)) {
-        const feed = key => typeof data.remoteData?.[key] === "string" ? data.remoteData[key].trim() : "";
-        const remoteData = { motd: feed("motd"), patrons: feed("patrons") };
-        if (remoteData.motd !== current.remoteData.motd) ui.setMotdPayload(null);
-        current = {
-          minServerVersion: typeof data.minServerVersion === "string" && /^\d+\.\d+\.\d+$/.test(data.minServerVersion)
-            ? data.minServerVersion : "",
-          langs: data.langs,
-          servers: Array.isArray(data.servers) ? data.servers : [],
-          remoteData,
-        };
-        if (!receivedConfig) void loadFeed(remoteData.patrons, ui.setPatronsPayload);
-        receivedConfig = true;
-      }
-      const { motd } = current.remoteData;
-      void loadFeed(motd, payload => {
-        if (motd === current.remoteData.motd) ui.setMotdPayload(payload);
-      });
-      await ui.setAvailableLanguages(current.langs);
-    } finally {
-      loading = false;
-    }
+  const address = key => typeof feeds?.[key] === "string" ? feeds[key].trim() : "";
+  const patrons = address("patrons");
+  if (patrons) void load(patrons, ui.setPatronsPayload);
+  const motd = address("motd");
+  if (motd) {
+    const refresh = () => load(motd, ui.setMotdPayload);
+    void refresh();
+    setInterval(refresh, config.motdRefreshMs);
   }
-
-  return { refresh, get current() { return current; } };
 }
 
 async function init() {
@@ -846,9 +817,13 @@ async function init() {
   initializeStorage();
   streamCode = loadCode();
   const nativeAac = streamer.supportsNativeAac(encoderModes.native192);
-  await site.refresh();
-  await ui.loadLanguage(initialLink?.get("lang"));
-  loadServers();
+  const site = await fetchSiteJson("config.json").catch(() => null);
+  if (typeof site?.minServerVersion === "string" && /^\d+\.\d+\.\d+$/.test(site.minServerVersion)) {
+    minServerVersion = site.minServerVersion;
+  }
+  loadSiteFeeds(site?.remoteData);
+  await ui.loadLanguage(site?.langs, initialLink?.get("lang"));
+  loadServers(site?.servers);
   const saved = readStorage(storageKeys.server);
   selectedIndex =
     /^\d+$/.test(saved) && servers[Number(saved)]
@@ -868,7 +843,6 @@ async function init() {
   if (!(location.hash ? followHash() : handleServerLink(initialLink))) void refreshServerInfo();
   void ui.refreshDevices();
 
-  setInterval(site.refresh, config.configRefreshMs);
   document.addEventListener("visibilitychange", scheduleInfoPoll);
 }
 

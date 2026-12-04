@@ -20,7 +20,6 @@ let currentLanguage = "en";
 let languageOptions = { en: "English" };
 const translations = Object.create(null);
 const pendingTranslations = new Map();
-let languageInitialized = false;
 let motdPayload = null;
 let renderedMotdText = null;
 let serverStatus = { state: "loading" };
@@ -69,17 +68,6 @@ export function createUi(app) {
     syncLanguageLabel();
   }
 
-  function setAvailableLanguages(langs) {
-    const next = normalizeLanguageOptions(langs);
-    if (!languageSelectEl.length || JSON.stringify(next) !== JSON.stringify(languageOptions)) {
-      languageOptions = next;
-      renderLanguageOptions();
-    }
-    if (!languageInitialized) return;
-    if (!isSupportedLanguage(currentLanguage)) return setLanguage(fallbackLanguage());
-    if (!translations[currentLanguage] || !translations.en) return setLanguage(currentLanguage);
-  }
-
   function loadDictionary(code) {
     if (translations[code]) return;
     if (!pendingTranslations.has(code)) {
@@ -88,7 +76,7 @@ export function createUi(app) {
         .then(data => {
           if (data && typeof data === "object" && !Array.isArray(data)) translations[code] = data;
         })
-        .catch(() => {}) // A later selection or config refresh can retry.
+        .catch(() => {}) // A later language selection can retry.
         .finally(() => pendingTranslations.delete(code));
       pendingTranslations.set(code, request);
     }
@@ -120,14 +108,15 @@ export function createUi(app) {
 
   async function setLanguage(language, remember = false) {
     if (!isSupportedLanguage(language)) return;
-    languageInitialized = true;
     currentLanguage = languageSelectEl.value = language;
     if (remember) app.writeStorage(app.storageKeys.language, language);
     await Promise.all([loadDictionary("en"), loadDictionary(language)]);
     if (currentLanguage === language) applyLanguage();
   }
 
-  function loadLanguage(override) {
+  function loadLanguage(langs, override) {
+    languageOptions = normalizeLanguageOptions(langs);
+    renderLanguageOptions();
     const preferred = isSupportedLanguage(override) ? override : app.readStorage(app.storageKeys.language);
     return setLanguage(isSupportedLanguage(preferred) ? preferred : preferredBrowserLanguage());
   }
@@ -439,7 +428,6 @@ export function createUi(app) {
     openServerDialog,
     closeServerDialog: () => dialog.close(),
     setServers,
-    setAvailableLanguages,
     loadLanguage,
     setLanguage,
     setNativeAacAvailable,
