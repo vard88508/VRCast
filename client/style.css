@@ -1202,6 +1202,41 @@ input { color: inherit; }
   background: var(--preview-bg);
 }
 .video-preview canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+@supports (backdrop-filter: blur(1px)) and (mask-composite: intersect, subtract) {
+  @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+    /* Give the scrollport paint space without resizing the preview or moving its controls. */
+    .mixer:has(.video-stage canvas) {
+      --ambient-reach: clamp(3rem, 9vw, 6rem);
+      width: max(calc(100% + 2 * var(--gutter)), calc(100vw - 2 * var(--gutter)));
+      margin-block: calc(-1 * var(--ambient-reach));
+      padding-block: var(--ambient-reach);
+    }
+    .mixer:has(.video-stage canvas) .mixer-row { width: min(100%, calc(100vw - 2 * var(--gutter))); }
+    .mixer-video:has(.video-stage canvas) {
+      position: relative;
+      align-self: flex-start;
+      z-index: 0;
+    }
+    /* Match the card's rounded cutout and ease the glow out to transparent. */
+    .mixer-video:has(.video-stage canvas)::after {
+      --side: clamp(0px, 50vw - 50%, var(--ambient-reach));
+      --fade: transparent, #0002 calc(var(--ambient-reach) / 3), #000a calc(var(--ambient-reach) * 2 / 3),
+        #000 var(--ambient-reach), #000 calc(100% - var(--ambient-reach)),
+        #000a calc(100% - var(--ambient-reach) * 2 / 3), #0002 calc(100% - var(--ambient-reach) / 3), transparent;
+      content: "";
+      position: absolute;
+      inset: calc(-1 * var(--ambient-reach)) calc(-1 * var(--side));
+      padding: var(--ambient-reach) var(--side);
+      border-radius: calc(var(--side) + var(--radius)) / calc(var(--ambient-reach) + var(--radius));
+      pointer-events: none;
+      /* Cut dim spill, then lift black to the page's background luminance (~10/255). */
+      backdrop-filter: blur(calc(var(--ambient-reach) * 0.72)) saturate(1.3) contrast(1.32) contrast(0.92);
+      mask: linear-gradient(90deg, var(--fade)), linear-gradient(var(--fade)), linear-gradient(#000 0 0) content-box;
+      mask-composite: intersect, subtract;
+    }
+    .page:has(.video-stage canvas) :is(.stream-heading, .stream-link, .session-summary, .site-footer) { z-index: 1; }
+  }
+}
 .mixer-channel:has(.file-play) .video-preview { cursor: pointer; }
 .file-controls { display: flex; align-items: center; gap: var(--space-sm); }
 .file-timeline { position: relative; display: grid; container-type: inline-size; flex: 1; min-width: 0; }
