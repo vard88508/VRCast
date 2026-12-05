@@ -282,10 +282,9 @@ input { color: inherit; }
 .server-tooltip::before, #new-link-tip::before {
   content: ""; position: absolute; inset: auto 0 100%; height: var(--tip-gap);
 }
-.server-tooltip .status-dot { display: inline-block; margin-inline-end: 0.375rem; vertical-align: middle; }
-.server-toggle[aria-expanded="false"]:focus-visible ~ .server-tooltip { display: block; }
+.server-toggle[aria-expanded="false"]:focus-visible ~ .server-tooltip:not(:empty) { display: block; }
 @media (hover: hover) {
-  .server-picker:hover .server-toggle[aria-expanded="false"] ~ .server-tooltip { display: block; }
+  .server-picker:hover .server-toggle[aria-expanded="false"] ~ .server-tooltip:not(:empty) { display: block; }
 }
 .server-dialog, .error-dialog {
   --control-height: var(--compact-height);
@@ -637,7 +636,7 @@ input { color: inherit; }
 .stream-main[data-mode="audio"] .mixer-audio:has(.audio-channels:not(:empty)):has(> .add-source:not([hidden]))::before { content: ""; }
 .audio-ambient { display: none; }
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
-  .stream-main[data-mode="audio"] .session-panel:has(.audio-channels:not(:empty)) {
+  .stream-main[data-mode="audio"] .session-panel:has(> .audio-ambient:not([hidden])):has(.audio-channels:not(:empty)) {
     display: grid;
     grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr);
     position: relative;

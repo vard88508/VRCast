@@ -292,14 +292,12 @@ export function createUi(app) {
     const selection = window.getSelection();
     if (tip.matches(":hover") && !selection?.isCollapsed && tip.contains(selection?.anchorNode)) return;
     const description = [
-      label,
       app.serverDescription(app.selectedServer()),
       stats && "📹 " + v + "   👀 " + vl + "   🎙️ " + a + "   👂 " + al + "   📶 " + ping + " ms",
     ]
       .filter(Boolean)
       .join("\n");
-    const details = tip.querySelector(".server-details");
-    if (details.textContent !== description) details.textContent = description;
+    if (tip.textContent !== description) tip.textContent = description;
   }
 
   function setServers(names, selected, predefined, select, remove) {

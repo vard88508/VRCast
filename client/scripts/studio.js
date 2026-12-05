@@ -273,7 +273,7 @@ export function createStudio(app, tr) {
       stats.close();
       streaming = value;
       picking = null;
-      setAudioAmbient(value ? app.active : null);
+      setAudioAmbient?.(value ? app.active : null);
       updateSourceControls();
       if (value) flash($(".stream-link input"));
     },
@@ -285,7 +285,8 @@ export function createStudio(app, tr) {
 }
 
 function createAudioAmbient(app) {
-  const ambient = $(".audio-ambient");
+  const ambient = $(".audio-ambient:not([hidden])");
+  if (!ambient) return;
   const motion = matchMedia("(prefers-reduced-motion: no-preference) and (forced-colors: none)");
   let active, stop;
 
