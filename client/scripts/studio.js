@@ -33,6 +33,7 @@ export function createStudio(app, tr) {
     lastView = "",
     lastChoices = "";
   const mixer = createMixer(app, tr, () => choose("video"), pickFile, refreshDeviceLabels);
+  const setAudioAmbient = createAudioAmbient(app);
   const stats = createStreamStats(app, tr);
   const busy = () => app.sourceRequestInFlight || app.restartInFlight;
   function videoModeIssue() {
@@ -272,6 +273,7 @@ export function createStudio(app, tr) {
       stats.close();
       streaming = value;
       picking = null;
+      setAudioAmbient(value ? app.active : null);
       updateSourceControls();
       if (value) flash($(".stream-link input"));
     },
@@ -279,6 +281,71 @@ export function createStudio(app, tr) {
       lastView = "";
       refreshDeviceLabels();
     },
+  };
+}
+
+function createAudioAmbient(app) {
+  const ambient = $(".audio-ambient");
+  const motion = matchMedia("(prefers-reduced-motion: no-preference) and (forced-colors: none)");
+  let active, stop;
+
+  function sync() {
+    stop?.();
+    stop = null;
+    const session = active;
+    if (!session || app.active !== session || document.hidden || !motion.matches) return;
+    const { audioContext, mixer } = session;
+    let analyser;
+    try {
+      analyser = Object.assign(audioContext.createAnalyser(), {
+        fftSize: 2048, minDecibels: -76, maxDecibels: -12, smoothingTimeConstant: 0.12,
+      });
+      mixer.connect(analyser);
+    } catch { return; }
+
+    const binHz = audioContext.sampleRate / analyser.fftSize;
+    const firstBass = Math.ceil(35 / binHz);
+    const previousBass = new Uint8Array(Math.floor(180 / binHz) - firstBass + 1);
+    const spectrum = new Uint8Array(Math.ceil(4100 / binHz));
+    const bassScale = 255 * previousBass.length;
+    let floor = 0, beat = 0, lastPulse = 0;
+    const timer = setInterval(() => {
+      if (app.active !== session) return sync();
+      analyser.getByteFrequencyData(spectrum);
+      let level = 0, bass = 0, flux = 0;
+      for (let i = 1; i < spectrum.length; i++) level = Math.max(level, spectrum[i]);
+      for (let i = 0; i < previousBass.length; i++) {
+        const value = spectrum[firstBass + i];
+        bass += value;
+        flux += Math.max(0, value - previousBass[i]);
+        previousBass[i] = value;
+      }
+      bass /= bassScale;
+      // Relative bass energy and rising bins pick out attacks even in a loud mix.
+      const accent = Math.min(1, Math.max(0, bass - floor - 0.035) * 2.8 + flux / bassScale * 3);
+      floor += (bass - floor) * 0.08;
+      beat = Math.max(accent, beat * 0.66);
+      const pulse = Math.round(Math.min(1, level / 255 * 0.32 + beat * 0.75) * 100);
+      if (pulse === lastPulse) return;
+      ambient.toggleAttribute("data-audible", pulse > 5);
+      ambient.toggleAttribute("data-attack", pulse > lastPulse);
+      ambient.style.setProperty("--audio-pulse", pulse / 100);
+      lastPulse = pulse;
+    }, 33);
+    stop = () => {
+      clearInterval(timer);
+      try { mixer.disconnect(analyser); } catch { /* Session already disconnected. */ }
+      ambient.removeAttribute("data-audible");
+      ambient.removeAttribute("data-attack");
+      ambient.style.removeProperty("--audio-pulse");
+    };
+  }
+
+  document.addEventListener("visibilitychange", sync);
+  motion.addEventListener("change", sync);
+  return (session) => {
+    active = session?.mode === "audio" ? session : null;
+    sync();
   };
 }
 

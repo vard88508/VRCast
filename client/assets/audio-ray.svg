@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 320" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="fade" x2="0" y2="100%">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".23" stop-color="white" stop-opacity=".19"/>
+      <stop offset=".53" stop-color="white" stop-opacity=".65"/>
+      <stop offset=".8" stop-color="white"/>
+      <stop offset="1" stop-color="white" stop-opacity=".9"/>
+    </linearGradient>
+    <linearGradient id="core" x2="0" y2="100%">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".23" stop-color="white" stop-opacity=".19"/>
+      <stop offset=".53" stop-color="white" stop-opacity=".65"/>
+      <stop offset=".69" stop-color="white" stop-opacity=".53"/>
+      <stop offset=".94" stop-color="white" stop-opacity="0"/>
+    </linearGradient>
+    <path id="ray" d="M50 0C72 0 84 20 82 48C79 97 71 145 62 200C56 241 53 282 51 320H49C47 282 44 241 38 200C29 145 21 97 18 48C16 20 28 0 50 0Z"/>
+    <filter id="spread" x="-100%" y="-10%" width="300%" height="120%">
+      <feGaussianBlur stdDeviation="13"/>
+    </filter>
+    <filter id="soft" x="-50%" y="-10%" width="200%" height="120%">
+      <feGaussianBlur stdDeviation="4"/>
+    </filter>
+  </defs>
+  <use href="#ray" fill="url(#fade)" filter="url(#spread)"/>
+  <use href="#ray" fill="url(#core)" filter="url(#soft)" opacity=".75"/>
+</svg>

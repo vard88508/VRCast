@@ -635,6 +635,68 @@ input { color: inherit; }
   grid-template-rows: minmax(0, var(--control-height)) max-content max-content;
 }
 .stream-main[data-mode="audio"] .mixer-audio:has(.audio-channels:not(:empty)):has(> .add-source:not([hidden]))::before { content: ""; }
+.audio-ambient { display: none; }
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .stream-main[data-mode="audio"] .session-panel:has(.audio-channels:not(:empty)) {
+    display: grid;
+    grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr);
+    position: relative;
+    isolation: isolate;
+    .mixer { align-self: stretch; justify-self: center; }
+    /* Paint behind the mixer without expanding its scrollport. */
+    .audio-ambient {
+      display: block;
+      position: absolute;
+      grid-row: 2 / span 1;
+      inset: 50% auto auto 50%;
+      z-index: -1;
+      width: min(52rem, calc(100% + 2 * var(--gutter)));
+      height: min(36rem, calc(100% + 11rem));
+      translate: -50% -50%;
+      overflow: clip;
+      pointer-events: none;
+      mask: linear-gradient(90deg, transparent, #000 12% 88%, transparent),
+        linear-gradient(transparent, #000 17% 83%, transparent);
+      mask-composite: intersect;
+    }
+  }
+  .audio-ray-field {
+    --pulse: clamp(0, calc((var(--audio-pulse, 0) - 0.05) * 1.05), 1);
+    position: absolute;
+    inset: 50% auto auto 50%;
+    width: min(49rem, max(105%, 28rem));
+    aspect-ratio: 1;
+    translate: -50% -50%;
+    opacity: calc(var(--pulse) * 0.84);
+    transition: opacity 175ms ease-out;
+    animation: audio-rays-turn 25s linear infinite paused, audio-rays-color 27s ease-in-out infinite alternate paused;
+  }
+  .audio-ray-field > span {
+    position: absolute;
+    inset: auto auto 50% 43%;
+    width: 14%;
+    height: 49%;
+    transform-origin: center bottom;
+    rotate: var(--angle);
+    scale: var(--beam-width, 1) var(--beam-length);
+    background: linear-gradient(to top, #edf7ff, #a9d6ff 38%, #528bde 84%);
+    mask: url("assets/audio-ray.svg") center / 100% 100% no-repeat;
+    animation: audio-ray-drift calc(4s + 0.39s * var(--ray-index)) ease-in-out
+      calc(-1.3s * var(--ray-index)) infinite alternate;
+  }
+  .audio-ambient[data-attack] .audio-ray-field { transition-duration: 35ms; }
+  .audio-ambient[data-audible] .audio-ray-field { animation-play-state: running; }
+  @keyframes audio-ray-drift {
+    from { transform: rotate(-4deg) scaleY(0.7); opacity: 0.6; }
+    to { transform: rotate(4deg) scaleY(1.24); opacity: 0.94; }
+  }
+  @keyframes audio-rays-turn { from { rotate: 0turn; } to { rotate: 1turn; } }
+  @keyframes audio-rays-color {
+    from { filter: hue-rotate(0deg); }
+    46% { filter: hue-rotate(-46deg); }
+    to { filter: hue-rotate(67deg); }
+  }
+}
 .stream-main[data-mode="video"] .mixer-row {
   display: flex;
   justify-content: safe center;
