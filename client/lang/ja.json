@@ -81,5 +81,6 @@
   "language": "言語",
   "encoder": "音声エンコーダー",
   "quality": "映像品質",
+  "muteTabLocally": "タブの音声をミュートする",
   "statistics": "配信統計"
 }

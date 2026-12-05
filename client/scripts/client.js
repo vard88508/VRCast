@@ -23,6 +23,7 @@ const storageKeys = {
   audioEncoder: `${storagePrefix}audio-encoder`,
   videoEncoder: `${storagePrefix}video-encoder`,
   videoQuality: `${storagePrefix}video-quality`,
+  muteTabLocally: `${storagePrefix}mute-tab-locally`,
   micDevice: `${storagePrefix}mic-device`,
   cameraDevice: `${storagePrefix}camera-device`,
   language: `${storagePrefix}language`,
@@ -111,6 +112,9 @@ const app = {
   writeJsonStorage,
   selectedEncoderMode,
   selectedVideoQuality,
+  get muteTabLocally() {
+    return ui.els.muteTabLocallyEl.checked;
+  },
   selectedServer,
   serverDescription,
   serverVideoEnabled,
@@ -769,7 +773,7 @@ function newLink() {
 }
 
 function bindEvents() {
-  const { encoderModeEl, videoQualityEl } = ui.els;
+  const { encoderModeEl, videoQualityEl, muteTabLocallyEl } = ui.els;
   ui.bind({ connectCustomServer, newLink });
   encoderModeEl.onchange = () => {
     if (streamMode && !active && !sourceRequestInFlight)
@@ -780,6 +784,10 @@ function bindEvents() {
     const quality = selectedVideoQuality();
     if (quality) saveVideoQuality(quality.id);
   };
+  muteTabLocallyEl.labels[0].hidden = !config.systemCaptureSupported;
+  muteTabLocallyEl.checked = readStorage(storageKeys.muteTabLocally) !== "0";
+  muteTabLocallyEl.onchange = () =>
+    writeStorage(storageKeys.muteTabLocally, muteTabLocallyEl.checked ? "1" : "0");
   document.addEventListener("visibilitychange", streamer.refreshScreenWakeLock);
   navigator.mediaDevices?.addEventListener("devicechange", ui.refreshDevices);
 }

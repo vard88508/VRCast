@@ -174,6 +174,7 @@ export function createStudio(app, tr) {
     $(".stop-stream").disabled = app.restartInFlight;
     for (const select of document.querySelectorAll(".source-settings select"))
       select.disabled = !!active || busy();
+    app.ui.els.muteTabLocallyEl.disabled = busy();
     if (changed) {
       if (view !== "stream") stats.close();
       if (view === "stream") {
@@ -668,6 +669,10 @@ function createStreamStats(app, tr) {
     const path = video.path === "normalized" ? "normalized canvas" : "placeholder canvas";
     const captureSize =
       video.trackWidth > 0 && video.trackHeight > 0 ? `${video.trackWidth}×${video.trackHeight}` : "unknown";
+    const { processorTotalFrames, processorDiscardedFrames } = video;
+    const processorStats = Number.isFinite(processorTotalFrames) && Number.isFinite(processorDiscardedFrames)
+      ? [`Capture processor: ${processorTotalFrames} frames received, ${processorDiscardedFrames} discarded`]
+      : [];
     return statsSection("VIDEO", [
       "Codec: H.264",
       `Rate control: adaptive quantizer (QP ${video.quantizer ?? "-"}, limit ${video.limitKbps?.toFixed(0) || "-"} kbps)`,
@@ -676,6 +681,7 @@ function createStreamStats(app, tr) {
       `Quantizer adjustments: ${video.quantizerAdjustments || 0}`,
       `Output: ${quality.width}×${quality.height} @ ${quality.fps} FPS`,
       `Capture track: ${captureSize} @ ${videoFpsLabel(video.trackFps)} FPS (${video.trackResizeMode || "unknown"})`,
+      ...processorStats,
       `Pipeline: dedicated worker, ${path}`,
       `Bitrate: ${video.kbps.toFixed(0)} kbps`,
       `Captured: ${videoFpsLabel(video.sourceFps)} FPS`,

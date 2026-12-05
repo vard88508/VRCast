@@ -81,5 +81,6 @@
   "language": "Sprache",
   "encoder": "Audio-Encoder",
   "quality": "Videoqualität",
+  "muteTabLocally": "Tab lokal stummschalten",
   "statistics": "Stream-Statistik"
 }

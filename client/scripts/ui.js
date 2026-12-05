@@ -9,6 +9,7 @@ const form = $(".server-form");
 const languageSelectEl = $(".language-control select");
 const encoderModeEl = $("[name=audio-encoder]");
 const videoQualityEl = $("[name=video-quality]");
+const muteTabLocallyEl = $("[name=mute-tab-locally]");
 const rtspUrlEl = $(".stream-link input");
 const motdEl = $(".motd");
 const patronsEl = $(".patrons");
@@ -71,7 +72,9 @@ export function createUi(app) {
   function loadDictionary(code) {
     if (translations[code]) return;
     if (!pendingTranslations.has(code)) {
-      const request = fetch("lang/" + code + ".json", { signal: AbortSignal.timeout(10000) })
+      const request = fetch("lang/" + code + ".json", {
+        cache: "no-cache", signal: AbortSignal.timeout(10000),
+      })
         .then(response => response.ok ? response.json() : null)
         .then(data => {
           if (data && typeof data === "object" && !Array.isArray(data)) translations[code] = data;
@@ -83,11 +86,11 @@ export function createUi(app) {
     return pendingTranslations.get(code);
   }
 
-  function tr(key) {
+  function tr(key, fallback = key) {
     return (
       (translations[currentLanguage] && translations[currentLanguage][key]) ||
       (translations.en && translations.en[key]) ||
-      key
+      fallback
     );
   }
 
@@ -238,7 +241,8 @@ export function createUi(app) {
 
   function applyLanguage() {
     document.documentElement.lang = currentLanguage;
-    for (const el of document.querySelectorAll("[data-i18n]")) el.textContent = tr(el.dataset.i18n);
+    for (const el of document.querySelectorAll("[data-i18n]"))
+      el.textContent = tr(el.dataset.i18n, el.textContent);
     for (const [el, key] of [
       [form.elements.address, "customServerApiPlaceholder"],
       [form.elements.password, "customServerPasswordPlaceholder"],
@@ -420,7 +424,7 @@ export function createUi(app) {
 
   return {
     ...studio,
-    els: { encoderModeEl, videoQualityEl },
+    els: { encoderModeEl, videoQualityEl, muteTabLocallyEl },
     tr,
     bind,
     openServerDialog,

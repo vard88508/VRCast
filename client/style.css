@@ -501,6 +501,47 @@ input { color: inherit; }
 }
 .source-help p { display: -webkit-box; }
 .source-settings { display: flex; flex-wrap: wrap; gap: var(--space-sm); }
+.setting-checkbox {
+  --checkbox-size: 1.375rem;
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  min-width: 0;
+  min-height: var(--control-height);
+  padding: var(--space-xs) calc((var(--control-height) - var(--checkbox-size)) / 2);
+  border-radius: var(--radius);
+  background-color: var(--surface);
+  color: var(--text);
+  font-size: var(--control-font-size);
+  line-height: 1.25;
+  text-align: start;
+}
+.setting-checkbox:has(input:enabled):hover { background-color: var(--surface-hover); }
+.setting-checkbox:has(input:enabled), .setting-checkbox input:enabled { cursor: pointer; }
+.setting-checkbox input {
+  flex: none;
+  width: var(--checkbox-size);
+  height: var(--checkbox-size);
+  margin: 0;
+}
+@media (forced-colors: none) {
+  .setting-checkbox input {
+    appearance: none;
+    display: grid;
+    place-items: center;
+    border: 0;
+    border-radius: 4px;
+    background-color: var(--page-bg);
+  }
+  .setting-checkbox input:checked::before {
+    content: "";
+    width: 0.75rem;
+    height: 0.4375rem;
+    border: solid var(--audio-accent);
+    border-width: 0 0 2px 2px;
+    transform: translateY(-1px) rotate(-45deg);
+  }
+}
 .setting-control, .add-source {
   --icon-width: 1.125rem;
   --icon-height: 0.875rem;

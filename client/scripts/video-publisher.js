@@ -114,7 +114,8 @@ export async function openVideoPublisher(session, source, createCanvas, onFailur
         try { track.contentHint = "motion"; } catch {}
         await constrainTrack(track, quality);
         if (change !== revision) return false;
-        candidate.frames = new MediaStreamTrackProcessor({ track, maxBufferSize: 1 }).readable;
+        candidate.processor = new MediaStreamTrackProcessor({ track, maxBufferSize: 1 });
+        candidate.frames = candidate.processor.readable;
       }
       const { frames } = candidate;
       const ack = new Promise((resolve, reject) => {
@@ -160,9 +161,11 @@ export async function openVideoPublisher(session, source, createCanvas, onFailur
       stats(detailed) {
         if (!detailed) return stats;
         const settings = input?.track?.getSettings() || {};
+        const processor = input?.processor;
         return { ...stats, networkDrops, networkPaused: transport.congested,
           trackWidth: settings.width, trackHeight: settings.height, trackFps: settings.frameRate,
-          trackResizeMode: settings.resizeMode };
+          trackResizeMode: settings.resizeMode,
+          processorTotalFrames: processor?.totalFrames, processorDiscardedFrames: processor?.discardedFrames };
       },
     };
   } catch (error) {
@@ -177,7 +180,8 @@ function fileVideoInput(media) {
   const { port1: sender, port2: port } = new MessageChannel();
   const events = new AbortController();
   const { signal } = events;
-  let pending, activeTrack, requested = false, callback, lastTime;
+  const input = { frames: port, close };
+  let pending, requested = false, callback, lastTime;
 
   function flush() {
     if (!requested || !pending) return;
@@ -199,10 +203,10 @@ function fileVideoInput(media) {
   }
   function follow(track) {
     if (track.kind !== "video") { track.stop(); return; }
-    if (track === activeTrack) return;
-    activeTrack = track;
-    const { readable } = new MediaStreamTrackProcessor({ track, maxBufferSize: 1 });
-    readable.pipeTo(new WritableStream({ write: offer }), { signal }).catch(error => {
+    if (track === input.track) return;
+    input.track = track;
+    input.processor = new MediaStreamTrackProcessor({ track, maxBufferSize: 1 });
+    input.processor.readable.pipeTo(new WritableStream({ write: offer }), { signal }).catch(error => {
       if (!signal.aborted) { sender.postMessage(String(error)); close(); }
     });
   }
@@ -224,14 +228,15 @@ function fileVideoInput(media) {
       // Native capture follows the decoder, not painting of the browser tab.
       capture.addEventListener("addtrack", ({ track }) => follow(track), { signal });
       capture.getTracks().forEach(follow);
-      return { frames: port, close, get track() { return activeTrack; } };
+      return input;
     }
     const paint = () => { snapshot(); callback = media.requestVideoFrameCallback(paint); };
     callback = media.requestVideoFrameCallback(paint);
     // Without element capture, hidden tabs can still sample on the mixer's audio clock.
-    return { frames: port, close, sampleHidden() {
+    input.sampleHidden = () => {
       if (document.hidden && !media.paused && media.currentTime !== lastTime) snapshot();
-    } };
+    };
+    return input;
   } catch (error) {
     close();
     throw error;

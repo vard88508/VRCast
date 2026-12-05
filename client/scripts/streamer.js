@@ -65,11 +65,22 @@ export function createStreamer(app) {
     return error?.name === "AbortError" || error?.name === "NotAllowedError";
   }
 
+  function keepDisplayCaptureFocus(options) {
+    if (typeof globalThis.CaptureController?.prototype?.setFocusBehavior === "function") {
+      try {
+        const controller = new CaptureController();
+        controller.setFocusBehavior("focus-capturing-application");
+        return { ...options, controller };
+      } catch {}
+    }
+    return options;
+  }
+
   async function getDisplayMediaCompat(primary, fallbacks = []) {
     let lastError;
     for (const constraints of [primary, ...fallbacks]) {
       try {
-        return await navigator.mediaDevices.getDisplayMedia(constraints);
+        return await navigator.mediaDevices.getDisplayMedia(keepDisplayCaptureFocus(constraints));
       } catch (error) {
         if (!isDisplayMediaConstraintError(error)) throw error;
         lastError = error;
@@ -90,8 +101,10 @@ export function createStreamer(app) {
 
   function displayMediaOptions(video, audio) {
     return {
-      video,
-      audio,
+      video: { ...video, displaySurface: "browser", cursor: "motion" },
+      audio: { ...audio, suppressLocalAudioPlayback: app.muteTabLocally },
+      audioSelection: "preferred",
+      monitorTypeSurfaces: "include",
       systemAudio: "include",
       windowAudio: "window",
       surfaceSwitching: "include",
