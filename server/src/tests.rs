@@ -1,6 +1,6 @@
 use super::config::{
-    DEFAULT_VIDEO_QUALITIES, H264_DEFAULT_MAX_ACCESS_UNIT_BYTES, H264_HARD_MAX_ACCESS_UNIT_BYTES,
-    parse_redirect_url, parse_video_qualities,
+    DEFAULT_VIDEO_INGEST_BURST_SECS, DEFAULT_VIDEO_QUALITIES, H264_DEFAULT_MAX_ACCESS_UNIT_BYTES,
+    H264_HARD_MAX_ACCESS_UNIT_BYTES, parse_redirect_url, parse_video_qualities,
 };
 use super::limits::{
     TokenBucket, try_acquire_connection, try_acquire_listener_ip, try_acquire_streamer_ip,
@@ -204,10 +204,8 @@ fn config_accepts_example_quotes_comments_crlf_and_utf8_bom() {
     let config = Config::from_sources(&directory.0, []).unwrap();
     assert_eq!(config.server_name, "Self-Hosted Instance");
     assert_eq!(config.channel_buffer, 128);
-    assert_eq!(
-        config.max_h264_frame_bytes,
-        H264_DEFAULT_MAX_ACCESS_UNIT_BYTES
-    );
+    assert_eq!(config.max_h264_frame_bytes, 1_048_576);
+    assert_eq!(config.video_ingest_burst_secs, 12);
 
     fs::write(
         directory.0.join(".env"),
@@ -1055,7 +1053,7 @@ fn test_config() -> Config {
         video_qualities: parse_video_qualities(DEFAULT_VIDEO_QUALITIES).unwrap(),
         video_qp: None,
         max_h264_frame_bytes: H264_DEFAULT_MAX_ACCESS_UNIT_BYTES,
-        video_ingest_burst_secs: DEFAULT_TOKEN_BUCKET_BURST_SECS,
+        video_ingest_burst_secs: DEFAULT_VIDEO_INGEST_BURST_SECS,
         max_connections: 0,
         max_streamers: 1,
         max_streamers_per_ip: 3,

@@ -10,14 +10,13 @@ use std::{
     time::Duration,
 };
 
-use super::DEFAULT_TOKEN_BUCKET_BURST_SECS;
-
 type ConfigResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 pub(super) const DEFAULT_VIDEO_QUALITIES: &str =
     "1280x720*30/2000,1280x720*60/4000,1920x1080*30/3000,1920x1080*60/6000";
-pub(super) const H264_DEFAULT_MAX_ACCESS_UNIT_BYTES: usize = 512 * 1024;
+pub(super) const H264_DEFAULT_MAX_ACCESS_UNIT_BYTES: usize = 1024 * 1024;
 pub(super) const H264_HARD_MAX_ACCESS_UNIT_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const DEFAULT_VIDEO_INGEST_BURST_SECS: usize = 12;
 const MAX_VIDEO_QUALITIES: usize = 32;
 const MAX_VIDEO_INGEST_BURST_SECS: usize = 60;
 
@@ -203,7 +202,7 @@ impl Config {
             )?,
             video_ingest_burst_secs: values.bounded_usize(
                 "VIDEO_INGEST_BURST_SECS",
-                DEFAULT_TOKEN_BUCKET_BURST_SECS,
+                DEFAULT_VIDEO_INGEST_BURST_SECS,
                 MAX_VIDEO_INGEST_BURST_SECS,
             )?,
             max_connections: values.number("MAX_CONNECTIONS", 320),

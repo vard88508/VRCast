@@ -90,8 +90,8 @@ const STREAM_BLACKLIST_RELOAD_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_STREAMER_IP_BANS: usize = 65_536;
 const STREAMER_LISTENER_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 const STREAMER_CONTROL_MESSAGES_PER_SECOND: usize = 8;
+const STREAMER_CONTROL_BURST_SECS: usize = 2;
 const RTCP_REPORT_INTERVAL: Duration = Duration::from_secs(5);
-const DEFAULT_TOKEN_BUCKET_BURST_SECS: usize = 2;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]

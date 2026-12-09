@@ -26,12 +26,13 @@ use super::media::{
 use super::{
     AAC_ABUSE_BURST_SECS, AAC_ABUSE_MAX_FRAMES_PER_SECOND, AAC_ABUSE_MAX_INGEST_BYTES_PER_SECOND,
     AAC_INGEST_BURST_SECS, AAC_MAX_FRAMES_PER_SECOND, AAC_MAX_INGEST_BYTES_PER_SECOND,
-    AAC_SAMPLE_RATE, AppState, Channel, Config, DEFAULT_TOKEN_BUCKET_BURST_SECS, H264_CLOCK_RATE,
-    MEDIA_CLOCK_RATE, STREAMER_CONTROL_MESSAGES_PER_SECOND, STREAMER_LISTENER_UPDATE_INTERVAL,
-    StreamMode, VideoQuality, advance_stream_generation, block_streamer_ip_if_blacklisted,
-    cleanup_channel, hash_code, limit_allows, max_ws_message_bytes, origin_allowed,
-    password_allowed, peer_id, reserve_channel, stream_id_for_log, streamer_ip_is_blocked,
-    text_response, text_response_with_cors, validate_code, wake_media_listeners,
+    AAC_SAMPLE_RATE, AppState, Channel, Config, H264_CLOCK_RATE, MEDIA_CLOCK_RATE,
+    STREAMER_CONTROL_BURST_SECS, STREAMER_CONTROL_MESSAGES_PER_SECOND,
+    STREAMER_LISTENER_UPDATE_INTERVAL, StreamMode, VideoQuality, advance_stream_generation,
+    block_streamer_ip_if_blacklisted, cleanup_channel, hash_code, limit_allows,
+    max_ws_message_bytes, origin_allowed, password_allowed, peer_id, reserve_channel,
+    stream_id_for_log, streamer_ip_is_blocked, text_response, text_response_with_cors,
+    validate_code, wake_media_listeners,
 };
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -445,7 +446,7 @@ async fn streamer_session(mut socket: WebSocket, mut guard: StreamerGuard) {
         ) && !control_ingest.allow(
             1,
             STREAMER_CONTROL_MESSAGES_PER_SECOND,
-            DEFAULT_TOKEN_BUCKET_BURST_SECS,
+            STREAMER_CONTROL_BURST_SECS,
         ) {
             warn!(%peer, %stream_id, "streamer exceeded control message rate");
             close_for_policy(&mut socket, "control message rate exceeded").await;
