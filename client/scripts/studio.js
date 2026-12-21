@@ -112,6 +112,7 @@ export function createStudio(app, tr) {
         button.onclick = () => begin(kind, { deviceId: device.value });
         button.ariaLabel += ": " + device.label;
         const select = document.createElement("select");
+        select.name = kind + "-device";
         select.className = "source-trigger";
         select.disabled = button.disabled;
         select.ariaLabel = button.ariaLabel;

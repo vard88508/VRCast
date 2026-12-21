@@ -22,7 +22,8 @@ SOFTWARE.
 
 ## License for the Visual Design
 
-VRCStreamer distributes a subset containing the GB, RU, and JP flags.
+VRCast distributes a subset of Twemoji Country Flags from `country-flag-emoji-polyfill` 0.1.10:
+AU, BR, CA, CN, CZ, DE, DK, ES, FI, FR, GB, ID, IN, IT, JP, KR, MX, NL, NO, PH, PL, PT, RO, RU, SA, SE, TH, TR, TW, UA, US, VN.
 
 The Emoji art in the "Twemoji Country Flags" font comes from [Twemoji](https://twitter.github.io/twemoji),
 and is used and redistributed under the CC-BY-4.0 [license terms](https://github.com/twitter/twemoji#license)

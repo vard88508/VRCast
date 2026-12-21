@@ -388,7 +388,7 @@ function requiredServerUpdate(version) {
   return order < 0 || (order === 0 && release[2]) ? minimum : "";
 }
 
-function loadServers(entries) {
+function loadServers(entries, linkedAddress) {
   const configured = serversByAddress(entries);
   baseServers = configured.size ? [...configured.values()] : fallbackServers;
   loadServerMetaCache();
@@ -398,6 +398,17 @@ function loadServers(entries) {
   const known = lastCustom && baseServers[findServer(baseServers, serverAddress(lastCustom))];
   if (known) known.password = readStorage(storageKeys.customPassword);
   rebuildServers();
+  const linked = findServer(servers, linkedAddress);
+  if (linked >= 0) {
+    selectedIndex = linked;
+    writeStorage(storageKeys.server, linkedAddress);
+    return;
+  }
+  const saved = readStorage(storageKeys.server);
+  selectedIndex =
+    /^\d+$/.test(saved) && servers[Number(saved)]
+      ? Number(saved)
+      : Math.max(0, findServer(servers, serverAddress(saved)));
 }
 
 function renderServers() {
@@ -427,7 +438,7 @@ function selectServer(index, info) {
     streamMode = session?.mode || null;
     renderServers();
     if (info) {
-      applyServerInfo(server, ...info, changed);
+      applyServerInfo(server, info, changed);
       deferInfoPoll();
     }
     else {
@@ -473,15 +484,15 @@ function serverConnectionReady() {
   return serverOnline;
 }
 
-function setServerStatus(state, stats = null, ping = null) {
+function setServerStatus(state, stats = null) {
   serverOnline = state === "online";
-  ui.setServerStatus(state, stats, ping);
+  ui.setServerStatus(state, stats);
   const apiHost = hostName(selectedServer().apiBase, "https://").replace(/\.$/, "");
   ui.setServerLinks(serverOnline && apiHost.endsWith(".vrcast.net"));
   ui.updateSourceControls();
 }
 
-function applyServerInfo(server, stats, ping, switching = false) {
+function applyServerInfo(server, stats, switching = false) {
   const key = serverKey(server);
   const meta = {
     name: String(stats.name || hostLabel(server.apiBase)),
@@ -498,7 +509,7 @@ function applyServerInfo(server, stats, ping, switching = false) {
   if (!active && !sourceRequestInFlight && streamMode === "video" && !meta.video) streamMode = null;
   if (switching || (!active && !sourceRequestInFlight))
     setVideoQualities(meta.video ? stats.video_qualities : [], active?.videoQuality?.id);
-  setServerStatus("online", stats, ping);
+  setServerStatus("online", stats);
   updateUrl();
   const minimum = requiredServerUpdate(stats.version);
   if (!minimum) notifiedServerUpdates.delete(key);
@@ -511,35 +522,38 @@ function applyServerInfo(server, stats, ping, switching = false) {
 class ServerPasswordError extends Error {}
 
 async function fetchServerInfo(server, signal = AbortSignal.timeout(10000)) {
-  const start = performance.now();
   const credentials = server.password && btoa(Array.from(
     textEncoder.encode(":" + server.password), byte => String.fromCharCode(byte)
   ).join(""));
-  const response = await fetch(apiUrlFor(server, "info"), {
+  const url = apiUrlFor(server, "info");
+  const start = performance.now();
+  const response = await fetch(url, {
     cache: "no-store",
     credentials: "omit",
     redirect: "error",
     headers: credentials ? { Authorization: "Basic " + credentials } : undefined,
     signal,
   });
+  const latencyMs = Math.round(performance.now() - start);
   if (response.status === 401) throw new ServerPasswordError(ui.tr("invalidServerPassword"));
   if (!response.ok) throw new Error("HTTP " + response.status);
   const stats = await response.json();
   if (!isRecord(stats) || typeof stats.rtsp_base !== "string" || !("audio_streams" in stats))
     throw new Error(ui.tr("invalidServer"));
-  return [stats, Math.round(performance.now() - start)];
+  stats.latencyMs = latencyMs;
+  return stats;
 }
 
 async function connectCustomServer(address, password, stillOpen) {
   const apiBase = serverAddress(address);
   if (!apiBase) throw new Error(ui.tr("invalidServer"));
   const entry = normalizeServerEntry({ apiBase, password });
-  const [stats, ping] = await fetchServerInfo(entry);
+  const stats = await fetchServerInfo(entry);
   if (!stillOpen() || sourceRequestInFlight || restartInFlight) return;
   bookmarkedServers.set(apiBase, entry);
   saveBookmarkedServers();
   rebuildServers();
-  await selectServer(findServer(servers, apiBase), [stats, ping]);
+  await selectServer(findServer(servers, apiBase), stats);
 }
 
 function takeLinkParams() {
@@ -562,10 +576,7 @@ function handleServerLink(params) {
     return;
   }
   ui.closeServerDialog();
-  if (index !== selectedIndex) {
-    selectServer(index);
-    return true; // Selecting a different server also refreshes its info.
-  }
+  selectServer(index);
 }
 
 function apiUrlFor(server, path) {
@@ -713,7 +724,7 @@ function deferInfoPoll() {
   scheduleInfoPoll();
 }
 
-async function refreshServerInfo() {
+async function refreshServerInfo(languageReady) {
   if (infoPoll) return;
   if (restartInFlight) return deferInfoPoll();
   const poll = new AbortController();
@@ -721,8 +732,9 @@ async function refreshServerInfo() {
   const timeout = setTimeout(() => poll.abort(), 10000);
   const server = selectedServer();
   try {
-    const [stats, ping] = await fetchServerInfo(server, poll.signal);
-    if (infoPoll === poll) applyServerInfo(server, stats, ping);
+    // On startup only the presentation of the result needs to wait for translations.
+    const stats = await fetchServerInfo(server, poll.signal).finally(() => languageReady);
+    if (infoPoll === poll) applyServerInfo(server, stats);
   } catch (error) {
     if (infoPoll !== poll) return;
     if (error instanceof ServerPasswordError) {
@@ -820,35 +832,39 @@ function loadSiteFeeds(feeds) {
   }
 }
 
+async function checkNativeAac() {
+  if (!await streamer.supportsNativeAac(encoderModes.native192)) return;
+  ui.enableNativeAac();
+  if (streamMode && !active && !sourceRequestInFlight && !restartInFlight) loadEncoderMode(streamMode);
+}
+
 async function init() {
   const initialLink = takeLinkParams();
   initializeStorage();
   streamCode = loadCode();
-  const nativeAac = streamer.supportsNativeAac(encoderModes.native192);
+  void checkNativeAac();
   const site = await fetchSiteJson("config.json").catch(() => null);
   if (typeof site?.minServerVersion === "string" && /^\d+\.\d+\.\d+$/.test(site.minServerVersion)) {
     minServerVersion = site.minServerVersion;
   }
+  const link = takeLinkParams() || initialLink;
+  const languageReady = ui.loadLanguage(site?.langs, link?.get("lang"));
+  const linkedAddress = serverAddress(link?.get("server"));
+  loadServers(site?.servers, linkedAddress);
+  void refreshServerInfo(languageReady);
   loadSiteFeeds(site?.remoteData);
-  await ui.loadLanguage(site?.langs, initialLink?.get("lang"));
-  loadServers(site?.servers);
-  const saved = readStorage(storageKeys.server);
-  selectedIndex =
-    /^\d+$/.test(saved) && servers[Number(saved)]
-      ? Number(saved)
-      : Math.max(0, findServer(servers, serverAddress(saved)));
+  await languageReady;
   renderServers();
   bindEvents();
-  ui.setNativeAacAvailable(await nativeAac);
-  ui.setStreamingControls(false);
   updateUrl();
   function followHash() {
     const params = takeLinkParams();
     if (params?.has("lang")) void ui.setLanguage(params.get("lang"));
-    return handleServerLink(params);
+    handleServerLink(params);
   }
   window.addEventListener("hashchange", followHash);
-  if (!(location.hash ? followHash() : handleServerLink(initialLink))) void refreshServerInfo();
+  if (location.hash) followHash();
+  else if (linkedAddress !== currentServerKey()) handleServerLink(link);
   void ui.refreshDevices();
 
   document.addEventListener("visibilitychange", scheduleInfoPoll);

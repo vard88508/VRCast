@@ -27,6 +27,7 @@ let serverStatus = { state: "loading" };
 
 export function createUi(app) {
   const studio = createStudio(app, tr);
+  const english = loadDictionary("en");
   let copyTimer;
   let dialogRevision = 0;
   let availableServers = [];
@@ -72,9 +73,7 @@ export function createUi(app) {
   function loadDictionary(code) {
     if (translations[code]) return;
     if (!pendingTranslations.has(code)) {
-      const request = fetch("lang/" + code + ".json", {
-        cache: "no-cache", signal: AbortSignal.timeout(10000),
-      })
+      const request = fetch("lang/" + code + ".json", { signal: AbortSignal.timeout(10000) })
         .then(response => response.ok ? response.json() : null)
         .then(data => {
           if (data && typeof data === "object" && !Array.isArray(data)) translations[code] = data;
@@ -113,7 +112,7 @@ export function createUi(app) {
     if (!isSupportedLanguage(language)) return;
     currentLanguage = languageSelectEl.value = language;
     if (remember) app.writeStorage(app.storageKeys.language, language);
-    await Promise.all([loadDictionary("en"), loadDictionary(language)]);
+    await Promise.all([english, loadDictionary(language)]);
     if (currentLanguage === language) applyLanguage();
   }
 
@@ -137,10 +136,9 @@ export function createUi(app) {
     studio.updateSourceControls();
   }
 
-  function setNativeAacAvailable(available) {
+  function enableNativeAac() {
     const nativeOption = encoderModeEl.querySelector('option[value="native192"]');
-    nativeOption.hidden = nativeOption.disabled = !available;
-    if (!available && encoderModeEl.value === "native192") encoderModeEl.value = "wasm192";
+    nativeOption.hidden = nativeOption.disabled = false;
   }
 
   function normalizeMotdText(value) {
@@ -279,7 +277,7 @@ export function createUi(app) {
   }
 
   function renderServerStatus() {
-    const { state, stats, ping } = serverStatus;
+    const { state, stats } = serverStatus;
     const label = tr(
       { online: "serverStatusOnline", offline: "serverStatusOffline", loading: "serverStatusLoading" }[state],
     );
@@ -297,10 +295,10 @@ export function createUi(app) {
     if (tip.matches(":hover") && !selection?.isCollapsed && tip.contains(selection?.anchorNode)) return;
     const description = [
       app.serverDescription(app.selectedServer()),
-      stats && "📹 " + v + "   👀 " + vl + "   🎙️ " + a + "   👂 " + al + "   📶 " + ping + " ms",
+      stats && `📹 ${v}   👀 ${vl}   🎙️ ${a}   👂 ${al}   📶 ${stats.latencyMs} ms`,
     ]
       .filter(Boolean)
-      .join("\n");
+      .join("\n\n");
     if (tip.textContent !== description) tip.textContent = description;
   }
 
@@ -432,7 +430,7 @@ export function createUi(app) {
     setServers,
     loadLanguage,
     setLanguage,
-    setNativeAacAvailable,
+    enableNativeAac,
     setServerLinks(official) {
       for (const el of document.querySelectorAll(
         '[data-i18n="footerPoliciesLink"],[data-i18n="footerReportAbuseLink"]',
@@ -442,8 +440,8 @@ export function createUi(app) {
     setVideoQualities,
     setMotdPayload,
     setPatronsPayload,
-    setServerStatus(state, stats, ping) {
-      serverStatus = { state, stats, ping };
+    setServerStatus(state, stats) {
+      serverStatus = { state, stats };
       renderServerStatus();
     },
     setRtspUrl(url) {

@@ -8,6 +8,14 @@
   <link rel="icon" href="assets/favicon.webp" type="image/webp">
   <link rel="stylesheet" href="style.css">
   <script type="module" src="scripts/client.js"></script>
+  <link rel="modulepreload" href="scripts/streamer.js">
+  <link rel="modulepreload" href="scripts/ui.js">
+  <link rel="modulepreload" href="scripts/dom.js">
+  <link rel="modulepreload" href="scripts/studio.js">
+  <link rel="modulepreload" href="scripts/sources.js">
+  <link rel="preload" as="font" href="assets/fonts/flags.woff2" crossorigin>
+  <link rel="preload" as="image" href="assets/vrcast-logo.webp" crossorigin>
+  <link rel="preload" as="image" href="assets/modes.webp" crossorigin>
 </head>
 <body>
   <div class="page">
@@ -85,7 +93,7 @@
           <div class="select-shell setting-control">
             <span class="setting-icon encoder-icon" aria-hidden="true"></span>
             <select name="audio-encoder" aria-label="Audio encoder">
-              <option value="native192">Native · 192 kbps</option>
+              <option value="native192" hidden disabled>Native · 192 kbps</option>
               <option value="wasm192">WASM · 192 kbps</option>
               <option value="wasm320">WASM · 320 kbps</option>
             </select>
@@ -111,7 +119,7 @@
             </button>
             <span id="new-link-tip" role="tooltip" data-i18n="newLink">New link</span>
           </div>
-          <input aria-label="Stream link" dir="ltr" value="" readonly spellcheck="false">
+          <input name="stream-link" aria-label="Stream link" dir="ltr" value="" readonly spellcheck="false">
           <button class="copy-link copy-action" type="button">
             <span aria-live="polite">Copy link</span>
           </button>
@@ -176,7 +184,7 @@
             <span class="language-flag"></span>
             <span></span>
           </span>
-          <select aria-label="Language"></select>
+          <select name="language" aria-label="Language"></select>
         </div>
       </div>
 
@@ -186,6 +194,14 @@
         <a target="_blank" rel="noopener noreferrer" href="https://patreon.com/vard">patreon.com/vard</a>
       </section>
     </footer>
+  </div>
+
+  <!-- Warm the CSS masks for the source picker and mixer without delaying the first view. -->
+  <div hidden>
+    <img src="assets/sources.webp" alt="" crossorigin fetchpriority="low">
+    <img src="assets/settings.webp" alt="" crossorigin fetchpriority="low">
+    <img src="assets/stream-indicator.webp" alt="" crossorigin fetchpriority="low">
+    <img src="assets/copy.svg" alt="" crossorigin fetchpriority="low">
   </div>
 
   <template id="audio-channel">
@@ -204,7 +220,7 @@
       <span class="meter-track">
         <span class="meter-lane" aria-hidden="true"></span>
         <span class="meter-lane" aria-hidden="true"></span>
-        <input type="range" min="0" max="150" value="100" aria-label="Source gain">
+        <input name="source-gain" type="range" min="0" max="150" value="100" aria-label="Source gain">
       </span>
       <span class="gain-value" aria-hidden="true">100</span>
     </label>
@@ -237,14 +253,14 @@
   </template>
 
   <template id="channel-device">
-    <div class="select-shell channel-device"><select></select></div>
+    <div class="select-shell channel-device"><select name="channel-device"></select></div>
   </template>
 
   <template id="file-controls">
     <div class="file-controls">
       <button class="file-play" type="button" aria-label="Play" disabled></button>
       <div class="file-timeline">
-        <input class="file-seek" type="range" min="0" max="0" value="0" step="0.1" aria-label="Seek" disabled>
+        <input class="file-seek" name="file-position" type="range" min="0" max="0" value="0" step="0.1" aria-label="Seek" disabled>
         <span class="seek-hint" aria-hidden="true" hidden></span>
       </div>
       <span class="file-time"><span>0:00</span> / <span>0:00</span></span>

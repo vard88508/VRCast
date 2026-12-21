@@ -197,7 +197,7 @@ export function createStreamer(app) {
   }
 
   async function supportsNativeAac(mode) {
-    if (!window.isSecureContext || !window.Worker) return false;
+    if (!window.isSecureContext || !window.Worker || !window.AudioEncoder || !window.AudioData) return false;
     let encoder;
     try {
       encoder = createAacEncoder(mode);

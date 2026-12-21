@@ -22,6 +22,7 @@ export async function copyContent(element) {
   const previous = document.activeElement;
   // Use the snapshot even if live stats changed while clipboard permission was pending.
   const field = document.createElement("textarea");
+  field.name = "clipboard-fallback";
   field.className = "clipboard-fallback";
   field.readOnly = true;
   field.value = text;

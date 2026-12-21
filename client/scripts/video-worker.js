@@ -259,7 +259,7 @@ function drawPlaceholder() {
 async function loadPlaceholderImage(url) {
   if (!url) throw new Error("Video placeholder image URL is missing.");
   if (!("createImageBitmap" in self)) throw new Error("createImageBitmap is not available in worker.");
-  const response = await fetch(url, { cache: "force-cache" });
+  const response = await fetch(url);
   if (!response.ok) throw new Error(`Video placeholder image failed to load: ${response.status}`);
   const image = await createImageBitmap(await response.blob());
   if (closed || url !== placeholderImageUrl) {
