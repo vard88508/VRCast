@@ -15,7 +15,7 @@ const motdEl = $(".motd");
 const patronsEl = $(".patrons");
 const motdLinkPattern = /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/gi;
 const patronTierKeys = ["Tier4", "Tier3", "Tier2", "Tier1"];
-const flags = { en: "🇬🇧", de: "🇩🇪", ru: "🇷🇺", ja: "🇯🇵" };
+const flags = { en: "🇬🇧", zh: "🇨🇳", de: "🇩🇪", ru: "🇷🇺", ja: "🇯🇵" };
 
 let currentLanguage = "en";
 let languageOptions = { en: "English" };
