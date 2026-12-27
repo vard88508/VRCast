@@ -2,7 +2,7 @@ class SourceProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this.gain = 1;
-    this.mute = false;
+    this.mute = true; // Stay silent until the first mixer settings arrive.
     this.forceMono = false;
     this.leftPeak = this.rightPeak = 0;
     this.levelFrames = 0;
@@ -24,7 +24,7 @@ class SourceProcessor extends AudioWorkletProcessor {
     const rightOut = output && output[1] ? output[1] : leftOut;
     if (!leftOut) return true;
 
-    const leftIn = input && input[0] ? input[0] : null;
+    let leftIn = input?.[0];
     if (!leftIn || this.mute) {
       leftOut.fill(0);
       if (rightOut !== leftOut) rightOut.fill(0);
@@ -32,7 +32,12 @@ class SourceProcessor extends AudioWorkletProcessor {
       return true;
     }
 
-    const rightIn = input[1] || leftIn;
+    let rightIn = input[1] || leftIn;
+    if (input.length === 6 || input.length === 8) {
+      this.downmixSurround(input, leftOut, rightOut);
+      leftIn = leftOut;
+      rightIn = rightOut;
+    }
     let leftPeak = 0, rightPeak = 0;
     for (let i = 0; i < leftOut.length; i++) {
       let left;
@@ -57,6 +62,21 @@ class SourceProcessor extends AudioWorkletProcessor {
     }
     this.reportLevel(leftOut.length, leftPeak, rightPeak);
     return true;
+  }
+
+  // FL, FR, center, LFE, surround pair, optional second pair. Normalize for coincident peaks.
+  downmixSurround(input, left, right) {
+    const center = Math.SQRT1_2, lfe = 0.25;
+    const pairs = input.length === 8 ? 2 : 1;
+    const surround = pairs === 2 ? 0.5 : Math.SQRT1_2;
+    const scale = 1 / (1 + center + lfe + pairs * surround);
+    for (let i = 0; i < left.length; i++) {
+      const shared = input[2][i] * center + input[3][i] * lfe;
+      const surroundL = input[4][i] + (pairs === 2 ? input[6][i] : 0);
+      const surroundR = input[5][i] + (pairs === 2 ? input[7][i] : 0);
+      left[i] = (input[0][i] + shared + surroundL * surround) * scale;
+      right[i] = (input[1][i] + shared + surroundR * surround) * scale;
+    }
   }
 
   reportLevel(frames, left, right) {

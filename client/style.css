@@ -374,12 +374,14 @@ input { color: inherit; }
 .stream-main[data-view="source"] { padding-block-end: var(--space-sm); }
 .stream-main:not([data-view="mode"]) .mode-panel,
 .stream-main:not([data-view="source"]) :is(.source-panel, .stream-back),
-.stream-main:not([data-view="stream"]) :is(.session-panel, .stop-stream),
+:root:not([data-stream-active]) .stop-stream,
+.stream-main:not([data-view="stream"]) .session-panel,
 .stream-main:not([data-mode="video"]) .video-setting { display: none; }
 .stream-heading { position: relative; display: grid; align-items: center; min-height: var(--control-height); }
 #stream-title { color: var(--text); font-size: 2rem; line-height: 1.15; text-wrap: balance; }
-[data-view="source"] #stream-title { margin-inline: calc(var(--control-height) + var(--space-sm)); }
+:root:not([data-stream-active]) [data-view="source"] #stream-title { margin-inline: calc(var(--control-height) + var(--space-sm)); }
 .stream-back { position: absolute; inset-inline-start: 0; display: grid; place-items: center; width: var(--control-height); padding: 0; }
+[data-stream-active] .stream-back { position: static; flex: none; }
 .stream-back svg { width: 1.25rem; height: 1.25rem; }
 .mode-panel, .source-panel { display: grid; grid-template-rows: subgrid; }
 .mode-panel { grid-row: span 2; }
@@ -579,7 +581,7 @@ input { color: inherit; }
   text-align: start;
 }
 [data-view="stream"] > :is(.stream-heading, .session-panel) { --control-height: var(--compact-height); }
-[data-view="stream"] .stream-heading { display: flex; justify-content: space-between; gap: var(--space); }
+[data-stream-active] .stream-heading { display: flex; justify-content: space-between; gap: var(--space); }
 .stream-indicator {
   --signal-off: color-mix(in srgb, var(--text-muted) 25%, var(--page-bg));
   position: absolute;
@@ -1331,7 +1333,8 @@ input { color: inherit; }
 /* Responsive layout and motion preferences */
 @media (max-width: 34rem) {
   .stream-main[data-view="stream"] { padding-block-start: var(--space); }
-  [data-view="stream"] .stream-heading { flex-wrap: wrap; }
+  [data-stream-active] .stream-heading { flex-wrap: wrap; }
+  [data-stream-active] [data-view="source"] #stream-title { order: 1; flex-basis: 100%; }
   .footer-bar { display: grid; justify-items: center; justify-content: stretch; }
   .footer-links { width: 100%; flex-wrap: wrap; justify-content: center; }
   .footer-links a { flex: 1 1 auto; padding-inline: var(--space-xs); }

@@ -62,6 +62,8 @@
   "replacesCapture": "替换当前共享的屏幕或标签页",
   "connecting": "正在打开源…",
   "fileError": "无法打开此媒体文件",
+  "noPlayableAudio": "未找到可播放的音轨。文件可能没有声音，或者浏览器不支持该音频编码。请尝试将音频转换为 AAC 或 Opus。",
+  "micUnavailable": "所选麦克风不可用。请重新连接或选择其他麦克风。",
   "needVideo": "请选择视频或图片文件",
   "imageNeedsVideo": "请选择视频模式以共享图片。",
   "oneFile": "单次只能拖放一个文件。",

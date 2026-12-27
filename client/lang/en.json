@@ -62,6 +62,8 @@
   "replacesCapture": "Replaces the shared screen or tab",
   "connecting": "Opening source…",
   "fileError": "Cannot open this media file.",
+  "noPlayableAudio": "No playable audio track found. The file may have no audio, or your browser may not support its codec. Try converting the audio to AAC or Opus.",
+  "micUnavailable": "The selected microphone is unavailable. Reconnect it or choose another microphone.",
   "needVideo": "Choose a video or image file.",
   "imageNeedsVideo": "Choose video mode to share an image.",
   "oneFile": "Drop one file at a time.",

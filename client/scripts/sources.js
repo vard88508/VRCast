@@ -157,13 +157,26 @@ async function openImageSource(file, quality) {
   }
 }
 
-export async function openFileSource(kind, { file, position = 0, playing = false, loop = false }, quality) {
+function hasPlayableAudio(media) {
+  // A capture track may not exist yet, even when the element has already decoded audio.
+  if (!media.videoWidth || media.audioTracks?.length || media.mozHasAudio || media.webkitAudioDecodedByteCount > 0)
+    return true;
+  const probe = (media.captureStream || media.mozCaptureStream)?.call(media);
+  // If the browser exposes no track list, let Web Audio handle the element.
+  if (!probe) return !media.audioTracks && media.mozHasAudio == null;
+  const hasAudio = probe.getAudioTracks().length > 0;
+  probe.getTracks().forEach(track => track.stop());
+  return hasAudio;
+}
+
+export async function openFileSource(kind, { file, position = 0, playing = false, loop = false }, quality, tr) {
   const type = file && fileType(file);
   if (!type) throw new Error("Choose a supported media file.");
   if (type === "image") {
     if (kind !== "videoFile") throw new Error("Images require video mode.");
     return openImageSource(file, quality);
   }
+  const video = kind === "videoFile";
   const media = document.createElement("video");
   media.playsInline = media.muted = true;
   media.loop = loop;
@@ -186,22 +199,14 @@ export async function openFileSource(kind, { file, position = 0, playing = false
         else resolve();
       };
       const timer = setTimeout(() => finish(new Error("Media load timed out.")), 15000);
-      media.onerror = () => finish(new Error(media.error?.message || "Unsupported media file."));
+      media.onerror = () => finish(new Error(video ? media.error?.message || tr("fileError") : tr("noPlayableAudio")));
       media.onloadeddata = () => finish();
       media.preload = "auto";
       media.src = url;
     });
-    const video = kind === "videoFile";
     if (video && !media.videoWidth) throw new Error("The file has no video track.");
-    // Sample the browser's actual track list, not the file extension. Release the probe immediately.
-    const probe = (media.captureStream || media.mozCaptureStream)?.call(media);
-    const hasAudio = probe
-      ? probe.getAudioTracks().length > 0
-      : media.audioTracks
-        ? media.audioTracks.length > 0
-        : !video || Boolean(media.webkitAudioDecodedByteCount);
-    probe?.getTracks().forEach((track) => track.stop());
-    if (!video && !hasAudio) throw new Error("The file has no audio track.");
+    const hasAudio = hasPlayableAudio(media);
+    if (!video && !hasAudio) throw new Error(tr("noPlayableAudio"));
     if (position) media.currentTime = position;
     files.set(stream, { media, file, hasAudio, playing, close });
     return stream;

@@ -172,7 +172,6 @@ export function createStudio(app, tr) {
     if (description.textContent !== hint) description.textContent = hint;
     $(".stream-back").disabled = busy();
     $(".new-link").disabled = busy() || !ready;
-    $(".stop-stream").disabled = app.restartInFlight;
     for (const select of document.querySelectorAll(".source-settings select"))
       select.disabled = !!active || busy();
     app.ui.els.muteTabLocallyEl.disabled = busy();
@@ -472,14 +471,10 @@ function createMixer(app, tr, changeVideo, pickFile, refreshDevices) {
       sourceLabel.setAttribute("aria-hidden", "true");
       wrap.append(sourceLabel);
       root.querySelector(".channel-name").replaceWith(wrap);
-      device.onchange = async () => {
+      device.onchange = () => {
         const id = device.value;
         device.value = source.deviceId;
-        await app.streamer.addOrReplaceSource(kind, {
-          deviceId: id,
-          settings: { ...settings },
-          hidden: source.videoHidden,
-        });
+        if (id !== source.deviceId) void app.streamer.addOrReplaceSource(kind, { deviceId: id });
       };
     } else {
       const change = document.createElement("button");
@@ -488,7 +483,7 @@ function createMixer(app, tr, changeVideo, pickFile, refreshDevices) {
       change.append(sourceLabel);
       if (video) change.onclick = changeVideo;
       else if (file) change.onclick = () => pickFile("audio");
-      else change.onclick = () => app.streamer.addOrReplaceSource(kind, { settings: { ...settings } });
+      else change.onclick = () => app.streamer.addOrReplaceSource(kind);
       root.querySelector(".channel-name").replaceWith(change);
     }
     remove.onclick = () => app.streamer.removeSource(source);

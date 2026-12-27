@@ -72,7 +72,7 @@ let serverMetaCache = Object.create(null);
 let serverInfo = null;
 let videoQualities = [];
 let sourceRequestInFlight = false;
-let restartInFlight = false;
+let restartInFlight = null;
 let selectedIndex = 0;
 let serverOnline = false;
 const notifiedServerUpdates = new Map();
@@ -100,7 +100,10 @@ const app = {
     sourceRequestInFlight = Boolean(value);
   },
   get restartInFlight() {
-    return restartInFlight;
+    return restartInFlight !== null;
+  },
+  cancelRestart() {
+    restartInFlight?.abort();
   },
   selectMode,
   get streamMode() {
@@ -449,8 +452,8 @@ function selectServer(index, info) {
     }
   }
   if (!session) return select(info);
-  return withRestart(async () => {
-    info ??= await fetchServerInfo(server);
+  return withRestart(async signal => {
+    info ??= await fetchServerInfo(server, AbortSignal.any([signal, AbortSignal.timeout(10000)]));
     if (active !== session) return;
     select(info);
     if (!changed) return;
@@ -459,7 +462,7 @@ function selectServer(index, info) {
       reportError(ui.tr(serverVideoEnabled() ? "serverMissingPreset" : "serverAudioOnly"));
       return;
     }
-    await streamer.restartActiveWithCurrentSources();
+    await streamer.restartActiveWithCurrentSources(signal);
     if (!active) selectMode(null);
   });
 }
@@ -763,24 +766,25 @@ async function refreshServerInfo(languageReady) {
 
 async function withRestart(action) {
   if (sourceRequestInFlight || restartInFlight) return;
-  restartInFlight = true;
+  restartInFlight = new AbortController();
+  const { signal } = restartInFlight;
   ui.updateSourceControls();
   try {
-    await action();
+    await action(signal);
   } catch (error) {
-    reportError(error);
+    if (!signal.aborted) reportError(error);
   } finally {
-    restartInFlight = false;
+    restartInFlight = null;
     ui.updateSourceControls();
   }
 }
 
 function newLink() {
   if (!serverOnline) return;
-  return withRestart(async () => {
+  return withRestart(async signal => {
     rotateCode();
     await updateUrl();
-    await streamer.restartActiveWithCurrentSources();
+    await streamer.restartActiveWithCurrentSources(signal);
   });
 }
 

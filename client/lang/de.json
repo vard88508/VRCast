@@ -62,6 +62,8 @@
   "replacesCapture": "Ersetzt den geteilten Bildschirm oder Tab.",
   "connecting": "Quelle wird geöffnet…",
   "fileError": "Diese Mediendatei kann nicht geöffnet werden.",
+  "noPlayableAudio": "Keine abspielbare Tonspur gefunden. Die Datei enthält möglicherweise keinen Ton oder dein Browser unterstützt den Audiocodec nicht. Versuche, den Ton in AAC oder Opus umzuwandeln.",
+  "micUnavailable": "Das ausgewählte Mikrofon ist nicht verfügbar. Schließe es erneut an oder wähle ein anderes Mikrofon.",
   "needVideo": "Wähle eine Video- oder Bilddatei.",
   "imageNeedsVideo": "Wähle den Videomodus, um ein Bild zu teilen.",
   "oneFile": "Lege nur eine Datei auf einmal ab.",
