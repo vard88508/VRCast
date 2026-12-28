@@ -374,6 +374,7 @@ export function createStreamer(app) {
 
   function applyAudioSourceSettings(source) {
     const { gain, forceMono } = source.settings;
+    source.file?.audio?.setMuted(source.muted || gain === 0);
     source.processor?.port.postMessage({
       type: "settings",
       gain,
@@ -437,7 +438,7 @@ export function createStreamer(app) {
       if (next.hasAudio) {
         if (isVideo(kind) && audioLimitReached(kind, session.sources)) throw new Error(ui.tr("audioLimit"));
         next.node = file
-          ? session.audioContext.createMediaElementSource(file.media)
+          ? file.audio?.connect(session.audioContext) ?? session.audioContext.createMediaElementSource(file.media)
           : session.audioContext.createMediaStreamSource(stream);
         next.processor = new AudioWorkletNode(session.audioContext, "source-processor", {
           numberOfInputs: 1,
@@ -452,7 +453,7 @@ export function createStreamer(app) {
       if (app.active !== session) throw new Error("Source change cancelled.");
       if (next.node) {
         next.node.connect(next.processor).connect(session.mixer);
-        if (file) file.media.muted = false;
+        if (file && !file.audio) file.media.muted = false;
       }
       session.sources[slot] = next;
       next.card.mount();
@@ -674,6 +675,7 @@ export function createStreamer(app) {
         ? {
             file: source.file.file,
             position: source.file.media?.currentTime,
+            audioTrack: source.file.audio?.selected,
             playing: source.file.media?.paused === false,
             loop: source.file.media?.loop,
           }

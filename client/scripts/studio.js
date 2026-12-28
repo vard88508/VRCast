@@ -510,6 +510,7 @@ function createMixer(app, tr, changeVideo, pickFile, refreshDevices) {
       };
     }
     const localizeFile = file?.media && attachFileControls(root, file, tr);
+    const localizeTracks = file?.audio?.choices.length > 1 ? attachAudioTracks(root, file.audio, tr) : null;
 
     function localize() {
       if (device) fillDevices(device, kind, source.deviceId);
@@ -523,6 +524,7 @@ function createMixer(app, tr, changeVideo, pickFile, refreshDevices) {
       if (hasAudio) slider.ariaLabel = tr("gain");
       remove.title = remove.ariaLabel = tr("remove");
       localizeFile?.();
+      localizeTracks?.();
       sync();
     }
     localize();
@@ -563,6 +565,57 @@ function createMixer(app, tr, changeVideo, pickFile, refreshDevices) {
     saveDevice,
     deviceOptions,
     refreshDevices: scanDevices,
+  };
+}
+
+function attachAudioTracks(card, audio, tr) {
+  const wrap = clone("channel-device");
+  wrap.classList.add("audio-tracks");
+  const icon = card.querySelector(".channel-mute svg").cloneNode(true);
+  icon.querySelector(".mute-slash").remove();
+  const select = wrap.querySelector("select");
+  select.name = "audio-track";
+  const counts = new Map();
+  const key = t => t.language + ":" + t.codec;
+  for (const track of audio.choices) counts.set(key(track), (counts.get(key(track)) || 0) + 1);
+  const label = card.querySelector(".channel-name .scroll-label").cloneNode(true);
+  label.setAttribute("aria-hidden", "true");
+  wrap.append(icon, label);
+  card.querySelector(".channel-identity").append(wrap);
+
+  function sync() {
+    select.selectedIndex = audio.selected;
+    const option = select.selectedOptions[0];
+    label.firstElementChild.textContent = option.dataset.short;
+    select.title = option.label;
+  }
+  select.onchange = async () => {
+    select.disabled = true;
+    try {
+      await audio.select(select.selectedIndex);
+    } catch (error) {
+      if (card.isConnected) reportError(error);
+    } finally {
+      select.disabled = false;
+      sync();
+    }
+  };
+  return () => {
+    const languages = new Intl.DisplayNames(document.documentElement.lang || "en", { type: "language" });
+    select.ariaLabel = tr("audioTrack");
+    select.replaceChildren(...audio.choices.map(({ name, language, codec, channels }, i) => {
+      const text = language !== "und" && /^[a-z]{2,3}$/i.test(language) ? languages.of(language) : "";
+      const lang = text && text[0].toLocaleUpperCase() + text.slice(1);
+      const title = lang || name || tr("audioTrack") + " " + (i + 1);
+      const format = codec === "truehd" ? "TrueHD" : codec === "opus" ? "Opus" : codec?.toUpperCase();
+      const layout = ({ 6: "5.1", 8: "7.1" })[channels];
+      const prefix = counts.get(key(audio.choices[i])) > 1 ? (i + 1) + ". " : "";
+      const full = prefix + [title, name !== title && name, format, layout].filter(Boolean).join(" · ");
+      const option = new Option(full, i);
+      option.dataset.short = prefix + [title, format].filter(Boolean).join(" · ");
+      return option;
+    }));
+    sync();
   };
 }
 

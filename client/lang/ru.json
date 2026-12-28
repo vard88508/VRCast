@@ -71,6 +71,7 @@
   "audioOnlyServerHint": "Этот сервер поддерживает только аудио",
   "videoHttpsHint": "Открой клиент по HTTPS, чтобы поделиться видео",
   "videoAudio": "Звук видео",
+  "audioTrack": "Аудиодорожка",
   "showVideo": "Показать видео",
   "remove": "Удалить",
   "unmute": "Включить звук",

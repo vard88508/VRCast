@@ -71,6 +71,7 @@
   "audioOnlyServerHint": "This server only supports audio",
   "videoHttpsHint": "Open the client over HTTPS to stream video",
   "videoAudio": "Audio From Video",
+  "audioTrack": "Audio track",
   "showVideo": "Show video",
   "remove": "Remove",
   "unmute": "Unmute",

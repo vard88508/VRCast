@@ -71,6 +71,7 @@
   "audioOnlyServerHint": "当前服务器仅支持音频",
   "videoHttpsHint": "请通过HTTPS打开客户端以推流视频",
   "videoAudio": "视频音频",
+  "audioTrack": "音轨",
   "showVideo": "显示视频",
   "remove": "移除",
   "unmute": "取消静音",

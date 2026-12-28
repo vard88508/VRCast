@@ -964,6 +964,23 @@ input { color: inherit; }
 .mixer-channel[data-mode="video"] .file-controls { padding-block-start: var(--space-sm); }
 .channel-identity { min-width: 0; }
 .mixer-channel[data-mode="video"] .channel-identity > .select-shell { width: 100%; }
+.channel-identity:has(.audio-tracks) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 0.9fr);
+  gap: var(--space-sm);
+}
+.channel-device.audio-tracks { --select-start: calc(var(--space) + 1.375rem); }
+.audio-tracks svg {
+  position: absolute;
+  inset-inline-start: var(--space);
+  align-self: center;
+  width: 1.125rem;
+  color: var(--audio-accent);
+  pointer-events: none;
+}
+@container channel (max-width: 24rem) {
+  .channel-identity:has(.audio-tracks) { grid-template-columns: minmax(0, 1fr); }
+}
 .mixer-channel[data-mode="audio"] .channel-identity { display: grid; grid-template-columns: minmax(0, 1fr); align-items: center; min-height: var(--control-height); }
 .mixer-channel[data-mode="video"] .channel-icon { width: var(--control-height); height: var(--control-height); }
 .channel-name {
@@ -1333,6 +1350,13 @@ input { color: inherit; }
 /* Responsive layout and motion preferences */
 @media (max-width: 34rem) {
   .stream-main[data-view="stream"] { padding-block-start: var(--space); }
+  .stream-main[data-view="stream"]:has(.audio-tracks) {
+    height: auto;
+    .mixer { container-type: inline-size; flex: none; grid-template-rows: auto; overflow: visible; }
+    .mixer-row { flex-wrap: wrap; row-gap: var(--space-sm); }
+    .mixer-video { flex: 1 0 100%; }
+    .mixer-audio > .add-source { position: static; writing-mode: horizontal-tb; }
+  }
   [data-stream-active] .stream-heading { flex-wrap: wrap; }
   [data-stream-active] [data-view="source"] #stream-title { order: 1; flex-basis: 100%; }
   .footer-bar { display: grid; justify-items: center; justify-content: stretch; }

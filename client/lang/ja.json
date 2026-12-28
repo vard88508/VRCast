@@ -71,6 +71,7 @@
   "audioOnlyServerHint": "このサーバーは音声配信のみに対応しています",
   "videoHttpsHint": "映像を配信するには HTTPS でクライアントを開いてください",
   "videoAudio": "映像の音声",
+  "audioTrack": "音声トラック",
   "showVideo": "映像を表示",
   "remove": "削除",
   "unmute": "ミュート解除",

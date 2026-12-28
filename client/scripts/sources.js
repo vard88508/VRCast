@@ -169,7 +169,7 @@ function hasPlayableAudio(media) {
   return hasAudio;
 }
 
-export async function openFileSource(kind, { file, position = 0, playing = false, loop = false }, quality, tr) {
+export async function openFileSource(kind, { file, position = 0, playing = false, loop = false, audioTrack }, quality, tr) {
   const type = file && fileType(file);
   if (!type) throw new Error("Choose a supported media file.");
   if (type === "image") {
@@ -182,7 +182,9 @@ export async function openFileSource(kind, { file, position = 0, playing = false
   media.loop = loop;
   const url = URL.createObjectURL(file);
   const stream = new MediaStream();
+  let audio;
   const close = () => {
+    audio?.close();
     media.onerror = null;
     media.pause();
     media.removeAttribute("src");
@@ -205,10 +207,19 @@ export async function openFileSource(kind, { file, position = 0, playing = false
       media.src = url;
     });
     if (video && !media.videoWidth) throw new Error("The file has no video track.");
-    const hasAudio = hasPlayableAudio(media);
+    const nativeAudio = hasPlayableAudio(media);
+    if (video && /\.(mkv|webm|mp4|mov|m4v)$/i.test(file.name)) {
+      try {
+        const { openFileAudio } = await import("./file-audio.js");
+        audio = await openFileAudio(file, media, nativeAudio, audioTrack, tr);
+      } catch (error) {
+        if (!nativeAudio) reportError(error);
+      }
+    }
+    const hasAudio = nativeAudio || Boolean(audio);
     if (!video && !hasAudio) throw new Error(tr("noPlayableAudio"));
     if (position) media.currentTime = position;
-    files.set(stream, { media, file, hasAudio, playing, close });
+    files.set(stream, { media, file, audio, hasAudio, playing, close });
     return stream;
   } catch (error) {
     close();
