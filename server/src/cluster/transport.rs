@@ -1,5 +1,6 @@
 use super::*;
 use crate::media::{H264AccessUnit, VideoFrame, validate_aac_access_unit};
+use crate::timing::{RelayClock, Track};
 use bytes::Bytes;
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
@@ -405,22 +406,27 @@ async fn send_media(socket: Socket, ch: &Channel, epoch: u64, video: bool) -> io
             a = audio.recv() => match a {
                 Ok(AudioMessage::Frame { access_unit, media_timestamp, published_at })
                     if published_at.elapsed() <= MAX_MEDIA_AGE => (0, media_timestamp, access_unit),
-                _ => continue,
+                Ok(AudioMessage::Wake) => continue,
+                _ => {
+                    // A lagged receiver otherwise continues at the oldest buffered packet.
+                    audio = ch.audio_tx.subscribe();
+                    continue;
+                }
             },
             v = async { frames.as_mut().unwrap().recv().await }, if frames.is_some() => match v {
-                Ok(VideoMessage::Frame(f)) if f.keyframe || !need_idr => {
-                    if f.published_at.elapsed() > MAX_MEDIA_AGE {
-                        need_idr = true;
+                Ok(VideoMessage::Frame(f)) if f.published_at.elapsed() <= MAX_MEDIA_AGE => {
+                    if need_idr && !f.keyframe {
                         continue;
                     }
                     need_idr = false;
                     (if f.keyframe { 1 } else { 2 }, f.media_timestamp, f.access_unit.into_bytes())
                 }
-                Err(_) => {
+                Ok(VideoMessage::Wake) => continue,
+                _ => {
+                    frames = Some(ch.video_tx.subscribe());
                     need_idr = true;
                     continue;
                 }
-                _ => continue,
             },
             _ = tokio::time::sleep(HEARTBEAT) => (KEEPALIVE, 0, Bytes::new()),
         };
@@ -504,6 +510,7 @@ async fn recv_media(
     max: usize,
 ) -> io::Result<()> {
     let mut hdr = [0u8; 13];
+    let mut clock = RelayClock::default();
     loop {
         timeout(HEARTBEAT * 3, r.read_exact(&mut hdr)).await??;
         let kind = hdr[0];
@@ -533,9 +540,18 @@ async fn recv_media(
         if ch.streamer.load(Ordering::Acquire) || ch.generation.load(Ordering::Acquire) != epoch {
             return Ok(());
         }
-        let access_unit = bytes.freeze();
         let published_at = Instant::now();
-        if kind == 0 {
+        let track = if kind == 0 {
+            Track::Audio
+        } else {
+            Track::Video
+        };
+        let keyframe = kind == 1;
+        if !clock.allows(track, media_timestamp, published_at, keyframe) {
+            continue;
+        }
+        let access_unit = bytes.freeze();
+        if track == Track::Audio {
             validate_aac_access_unit(&access_unit).map_err(invalid)?;
             let _ = ch.audio_tx.send(AudioMessage::Frame {
                 access_unit,
@@ -543,7 +559,6 @@ async fn recv_media(
                 published_at,
             });
         } else {
-            let keyframe = kind == 1;
             let access_unit = H264AccessUnit::parse(access_unit, keyframe, max).map_err(invalid)?;
             let _ = ch.video_tx.send(VideoMessage::Frame(VideoFrame {
                 access_unit,

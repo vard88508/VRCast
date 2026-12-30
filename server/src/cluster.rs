@@ -320,6 +320,9 @@ impl Cluster {
             return;
         }
         let desired = channel.as_ref().and_then(|ch| {
+            if ch.listeners.load(Ordering::Acquire) == 0 {
+                return None;
+            }
             let (peer, remote) = core.remote(key)?;
             let [audio, video] = core.local.views(key);
             if audio + video == 0 {
@@ -343,8 +346,10 @@ impl Cluster {
             }
             return;
         };
+        // A new local channel may replace the old one for the same publication.
         if let Some(p) = core.pulls.get(key)
             && p.epoch == epoch
+            && ch.generation.load(Ordering::Acquire) == epoch
         {
             p.video.send_if_modified(|old| {
                 let changed = *old != video;
@@ -432,16 +437,7 @@ impl Cluster {
                 let ok = allowed && link.book.insert(id, claim).is_ok();
                 link.send(Arc::new(Message::Ack(id, ok)));
             }
-            Message::Ack(id, ok) => {
-                if let Some(p) = core.pending.get_mut(&id)
-                    && p.peers & (1 << i) != 0
-                {
-                    p.peers &= !(1 << i);
-                    if !ok || p.peers == 0 {
-                        let _ = core.pending.remove(&id).unwrap().complete.send(ok);
-                    }
-                }
-            }
+            Message::Ack(id, ok) => core.acknowledge(i, id, ok),
             Message::Free(id) => {
                 core.links.get_mut(&i).unwrap().book.remove(id);
             }
@@ -523,7 +519,7 @@ impl Cluster {
     fn disconnected(&self, state: &Arc<AppState>, i: usize) {
         let mut core = self.core.lock().unwrap();
         if let Some(link) = core.links.remove(&i) {
-            core.pending.retain(|_, p| p.peers & (1 << i) == 0);
+            core.forget_peer(i);
             for key in link.streams.keys() {
                 self.reconcile(state, &mut core, key);
             }

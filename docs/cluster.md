@@ -74,5 +74,7 @@ Start a stream on your EU server. In the copied link, replace its hostname with 
 
 - **Traffic:** If everyone watching a stream on a remote server uses `/audio`, only audio crosses that link. When its last viewer leaves, the relay stops.
 - **Limits:** connected nodes share stream and viewer counts, bans and admission limits. Relays don't count as viewers. HTTP slots are reserved in small batches; ingest limits apply at the publishing server, and RTSP command limits apply per player.
-- **Tunnel down:** local streaming continues. Once the peer is marked offline, new local connections don't wait for it. Global limits and bans can't be guaranteed while disconnected. After reconnection the nodes resync; if both published the same ID, the lower private endpoint keeps it. Put critical bans in both blacklist files. Remote video players must reopen a lost stream; `/audio` can stay connected and wait.
+- **Tunnel congestion:** when a backlog drains in a burst, the receiving server skips stale frames. Audio can resume immediately; video waits for a fresh keyframe.
+- **Tunnel down:** local streaming continues. Once a peer is marked offline, new and pending requests only need approval from the remaining nodes. A request can still time out before the disconnect is detected. Global limits and bans can't be guaranteed while disconnected. Put critical bans in both blacklist files.
+- **Reconnection:** the nodes resync. If both published the same ID, the lower private endpoint keeps it. Remote video players must reopen a lost stream; `/audio` can stay connected and wait.
 - **More servers:** up to six. List every *other* server in each node's `CLUSTER_PEERS`, separated by commas.

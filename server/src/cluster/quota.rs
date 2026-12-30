@@ -154,8 +154,8 @@ impl Drop for Lease {
 }
 
 pub(super) struct Pending {
-    pub peers: u8,
-    pub complete: oneshot::Sender<bool>,
+    peers: u8,
+    complete: oneshot::Sender<bool>,
 }
 
 // Peers reserve at most four HTTP requests per round trip. Only this member's
@@ -214,6 +214,28 @@ pub(super) fn minute() -> u64 {
 }
 
 impl Core {
+    pub(super) fn acknowledge(&mut self, peer: usize, id: u64, ok: bool) {
+        if let Some(p) = self.pending.get_mut(&id)
+            && p.peers & (1 << peer) != 0
+        {
+            p.peers &= !(1 << peer);
+            if !ok || p.peers == 0 {
+                let _ = self.pending.remove(&id).unwrap().complete.send(ok);
+            }
+        }
+    }
+
+    // Apply the same partition policy to in-flight requests as to new ones.
+    // Only confirmed disconnects count; a timeout alone never grants admission.
+    pub(super) fn forget_peer(&mut self, peer: usize) {
+        for (_, pending) in self.pending.extract_if(|_, p| {
+            p.peers &= !(1 << peer);
+            p.peers == 0
+        }) {
+            let _ = pending.complete.send(true);
+        }
+    }
+
     pub fn http_used(&self, minute: u64, ip: IpAddr) -> usize {
         self.links
             .values()
@@ -245,6 +267,31 @@ impl Core {
         self.broadcast(message);
         Some(rx)
     }
+}
+
+#[test]
+fn disconnect_only_releases_votes_from_the_lost_peer() {
+    let mut core = Core::default();
+    let mut request = |id, peers| {
+        let (complete, rx) = oneshot::channel();
+        core.pending.insert(id, Pending { peers, complete });
+        rx
+    };
+    let mut last = request(1, 0b01);
+    let mut both = request(2, 0b11);
+    let mut other = request(3, 0b10);
+    let mut denied = request(4, 0b11);
+    core.acknowledge(1, 4, false);
+    core.forget_peer(0);
+    assert_eq!(last.try_recv(), Ok(true));
+    assert_eq!(denied.try_recv(), Ok(false));
+    assert_eq!(core.pending.len(), 2);
+    core.acknowledge(0, 2, true);
+    core.acknowledge(1, 2, false);
+    core.acknowledge(1, 3, true);
+    assert_eq!(both.try_recv(), Ok(false));
+    assert_eq!(other.try_recv(), Ok(true));
+    assert!(core.pending.is_empty());
 }
 
 async fn approved(answer: Option<oneshot::Receiver<bool>>) -> bool {

@@ -46,8 +46,7 @@ pub(crate) struct IngestClock {
     audio: SourceTrack,
     video: SourceTrack,
     anchor: Option<(Instant, u64)>,
-    backlog: UploadBacklog,
-    needs_keyframe: bool,
+    backlog: MediaBacklog,
 }
 
 impl IngestClock {
@@ -59,17 +58,7 @@ impl IngestClock {
         keyframe: bool,
     ) -> Option<u64> {
         let sample = self.normalize(track, timestamp, now);
-        if self.backlog.draining {
-            self.needs_keyframe |= track == Track::Video;
-            return None;
-        }
-        if track == Track::Video && self.needs_keyframe {
-            if !keyframe {
-                return None;
-            }
-            self.needs_keyframe = false;
-        }
-        Some(sample)
+        self.backlog.allows(track, keyframe).then_some(sample)
     }
 
     pub(crate) fn normalize(&mut self, track: Track, timestamp: u32, now: Instant) -> u64 {
@@ -127,20 +116,63 @@ impl IngestClock {
     }
 }
 
-// Measure excess upload delay once per stream, using the leading track so
-// a slow video encoder never stalls healthy audio. No frames are buffered.
+/// Peers send extended sample positions. Measure only the extra delay on
+/// this hop, without changing timestamps or comparing the servers' clocks.
 #[derive(Default)]
-struct UploadBacklog {
-    baseline: u64,
-    observation: Option<(Instant, u64)>,
-    draining: bool,
+pub(crate) struct RelayClock {
+    anchor: Option<(Instant, u64)>,
+    latest: u64,
+    backlog: MediaBacklog,
 }
 
-impl UploadBacklog {
+impl RelayClock {
+    pub(crate) fn allows(
+        &mut self,
+        track: Track,
+        sample: u64,
+        now: Instant,
+        keyframe: bool,
+    ) -> bool {
+        self.latest = self.latest.max(sample);
+        let (start, origin) = *self.anchor.get_or_insert((now, sample));
+        let expected = origin.saturating_add(samples(now.saturating_duration_since(start)) as u64);
+        if self.latest > expected {
+            self.anchor = Some((now, self.latest));
+        }
+        self.backlog
+            .observe(now, expected.saturating_sub(self.latest));
+        self.backlog.allows(track, keyframe)
+    }
+}
+
+// Measure excess network delay once per stream, using the leading track so
+// a slow video encoder never stalls healthy audio. No frames are buffered.
+#[derive(Default)]
+struct MediaBacklog {
+    baseline: u64,
+    observation: Option<(Instant, u64)>,
+    last_lag: u64,
+    draining: bool,
+    needs_keyframe: bool,
+}
+
+impl MediaBacklog {
+    fn allows(&mut self, track: Track, keyframe: bool) -> bool {
+        if track == Track::Video {
+            self.needs_keyframe = self.draining || (self.needs_keyframe && !keyframe);
+            return !self.needs_keyframe;
+        }
+        !self.draining
+    }
+
     fn observe(&mut self, now: Instant, lag: u64) {
         const SECOND: u64 = MEDIA_CLOCK_RATE as u64;
         const WINDOW_MS: u64 = 250;
         const WINDOW_SAMPLES: u64 = SECOND * WINDOW_MS / 1000;
+        // Only a jump between adjacent packets indicates a source-side skip.
+        // A queue can also drain by a second over the whole observation window.
+        let jumped = self.last_lag.saturating_sub(lag) >= SECOND;
+        self.last_lag = lag;
         let Some((at, previous)) = self.observation else {
             // The first IDR can precede the start of continuous delivery.
             self.baseline = lag;
@@ -151,7 +183,7 @@ impl UploadBacklog {
         let excess = lag - self.baseline;
         let recovered = previous.saturating_sub(lag);
         let elapsed = now.saturating_duration_since(at);
-        if excess <= WINDOW_SAMPLES || (excess <= SECOND && recovered >= SECOND) {
+        if excess <= WINDOW_SAMPLES || (excess <= SECOND && jumped) {
             // Near live, or the browser itself skipped to a fresh frame.
             self.draining = false;
         } else if !self.draining && excess > SECOND && recovered > WINDOW_SAMPLES {

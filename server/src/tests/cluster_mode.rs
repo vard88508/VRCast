@@ -1,4 +1,27 @@
 use super::*;
+use crate::timing::RelayClock;
+
+#[test]
+fn relay_skips_a_tunnel_burst_but_keeps_live_audio_and_waits_for_an_idr() {
+    let mut relay = RelayClock::default();
+    let start = Instant::now();
+    let pts = |ms: u64| 5_000_000_000 + ms * MEDIA_CLOCK_RATE as u64 / 1000;
+    assert!(relay.allows(Track::Video, pts(0), start, true));
+    let now = start + Duration::from_secs(3);
+    // A pause alone isn't a backlog. Several seconds arriving at once are.
+    assert!(relay.allows(Track::Audio, pts(20), now, false));
+    assert!(!relay.allows(Track::Video, pts(500), now, false));
+    assert!(!relay.allows(Track::Video, pts(1000), now, true));
+    assert!(!relay.allows(Track::Audio, pts(1500), now, false));
+    // A series of buffered frames is not a single jump to the live edge.
+    assert!(!relay.allows(Track::Video, pts(2000), now, true));
+    assert!(!relay.allows(Track::Audio, pts(2200), now, false));
+    assert!(relay.allows(Track::Audio, pts(3000), now, false));
+    assert!(!relay.allows(Track::Video, pts(3000), now, false));
+    let now = now + Duration::from_secs(1);
+    assert!(relay.allows(Track::Video, pts(4000), now, true));
+    assert!(relay.allows(Track::Video, pts(4033), now, false));
+}
 
 async fn eventually(mut ready: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(8), async {
@@ -278,7 +301,45 @@ async fn two_node_cluster() {
         drop(viewers.swap_remove(1));
         eventually(|| channel.video_tx.receiver_count() == 0).await;
         assert_eq!(channel.audio_tx.receiver_count(), 1);
+        // The last viewer can leave between a new SETUP's cluster reservation
+        // and its local channel registration. That reservation isn't a receiver.
+        let edge_state = &nodes[edge].0;
+        let pending = edge_state
+            .cluster
+            .as_ref()
+            .unwrap()
+            .reserve(
+                edge_state,
+                cluster::Claim::Viewer(Arc::from(key.as_str()), StreamMode::Audio),
+            )
+            .await
+            .ok()
+            .unwrap();
         drop(viewers);
+        eventually(|| {
+            !edge_state.channels.read().unwrap().contains_key(&key)
+                && origin_cluster.remote_listeners(&key) == 1
+                && channel.audio_tx.receiver_count() == 0
+        })
+        .await;
+        let mut next = BufReader::new(tokio::net::TcpStream::connect(nodes[edge].2).await.unwrap());
+        expect_rtsp(&mut next, "DESCRIBE", &uri, "", 200).await;
+        expect_setup(&mut next, &uri, 0, 200).await;
+        expect_rtsp(&mut next, "PLAY", &uri, "", 200).await;
+        drop(pending);
+        eventually(|| channel.video_tx.receiver_count() == 1).await;
+        send_ws(
+            &mut publisher,
+            2,
+            &frame(video_ts.wrapping_add(H264_CLOCK_RATE)),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !read_interleaved(&mut next).await.1.ends_with(&[0x65, 0x89]) {}
+        })
+        .await
+        .unwrap();
+        drop(next);
         eventually(|| {
             channel.audio_tx.receiver_count() == 0 && origin_cluster.remote_listeners(&key) == 0
         })

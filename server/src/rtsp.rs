@@ -267,35 +267,8 @@ async fn handle_rtsp_request(
                 } else {
                     StreamMode::Audio
                 };
-                let lease = if let Some(c) = &state.cluster {
-                    match c
-                        .reserve(state, super::cluster::Claim::Viewer(Arc::from(key), mode))
-                        .await
-                    {
-                        Ok(lease) => Some(lease),
-                        Err(_) => {
-                            write_rtsp_response(
-                                writer,
-                                "453 Not Enough Bandwidth",
-                                cseq,
-                                &[],
-                                None,
-                            )
-                            .await?;
-                            return Ok(false);
-                        }
-                    }
-                } else {
-                    None
-                };
-                match reserve_listener(state, key, mode) {
-                    Ok(guard) => {
-                        session.guard = Some(guard);
-                        session.cluster_view = lease;
-                        if let Some(c) = &state.cluster {
-                            c.refresh(state, key);
-                        }
-                    }
+                match reserve_listener(state, key, mode).await {
+                    Ok(guard) => session.guard = Some(guard),
                     Err(status) => {
                         write_rtsp_response(writer, status, cseq, &[], None).await?;
                         return Ok(false);
@@ -472,11 +445,21 @@ async fn handle_rtsp_request(
     Ok(false)
 }
 
-fn reserve_listener(
+async fn reserve_listener(
     state: &Arc<AppState>,
     key: &str,
     mode: StreamMode,
 ) -> Result<ListenerGuard, &'static str> {
+    let lease = if let Some(c) = &state.cluster {
+        let claim = super::cluster::Claim::Viewer(Arc::from(key), mode);
+        Some(
+            c.reserve(state, claim)
+                .await
+                .map_err(|_| "453 Not Enough Bandwidth")?,
+        )
+    } else {
+        None
+    };
     if state
         .active_listeners
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -504,12 +487,17 @@ fn reserve_listener(
     }
 
     state.listeners.counter(mode).fetch_add(1, Ordering::AcqRel);
-    Ok(ListenerGuard {
+    let guard = ListenerGuard {
+        _lease: lease,
         state: state.clone(),
         key: key.to_owned(),
         channel,
         mode,
-    })
+    };
+    if let Some(c) = &state.cluster {
+        c.refresh(state, key);
+    }
+    Ok(guard)
 }
 
 struct RtspTrackStart<T> {
@@ -1545,7 +1533,6 @@ async fn video_description(
 
 #[derive(Default)]
 pub(crate) struct RtspSession {
-    pub(crate) cluster_view: Option<super::cluster::Lease>,
     pub(crate) id: Option<String>,
     pub(crate) key: Option<String>,
     pub(crate) _listener_ip_guard: Option<ListenerIpGuard>,
@@ -1677,6 +1664,8 @@ impl fmt::Debug for RtspHeadersForLog<'_> {
 }
 
 pub(crate) struct ListenerGuard {
+    // Drop the lease after local cleanup so the relay sees the remaining listeners.
+    _lease: Option<super::cluster::Lease>,
     state: Arc<AppState>,
     key: String,
     channel: Arc<Channel>,
