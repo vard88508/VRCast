@@ -375,6 +375,7 @@ input { color: inherit; }
 .stream-main:not([data-view="mode"]) .mode-panel,
 .stream-main:not([data-view="source"]) :is(.source-panel, .stream-back),
 :root:not([data-stream-active]) .stop-stream,
+:root[data-stream-active] .setting-control,
 .stream-main:not([data-view="stream"]) .session-panel,
 .stream-main:not([data-mode="video"]) .video-setting { display: none; }
 .stream-heading { position: relative; display: grid; align-items: center; min-height: var(--control-height); }
@@ -1022,7 +1023,10 @@ input { color: inherit; }
 }
 .scroll-label > span { display: block; width: max-content; padding-inline: var(--space-xs); }
 @media (prefers-reduced-motion: no-preference) {
-  .scroll-label > span { animation: label-pan 5s linear infinite alternate; }
+  /* Start only after layout so the animation doesn't capture a zero-width viewport. */
+  @container (width > 0px) {
+    .scroll-label > span { animation: label-pan 5s linear infinite alternate; }
+  }
 }
 @keyframes label-pan {
   0%, 12% { transform: translateX(0); }
@@ -1349,6 +1353,7 @@ input { color: inherit; }
 
 /* Responsive layout and motion preferences */
 @media (max-width: 34rem) {
+  .motd:has(+ [data-view="stream"]) { block-size: calc(var(--control-height) + var(--space-sm)); }
   .stream-main[data-view="stream"] { padding-block-start: var(--space); }
   .stream-main[data-view="stream"]:has(.audio-tracks) {
     height: auto;
