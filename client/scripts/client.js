@@ -804,7 +804,6 @@ function bindEvents() {
   muteTabLocallyEl.checked = readStorage(storageKeys.muteTabLocally) !== "0";
   muteTabLocallyEl.onchange = () =>
     writeStorage(storageKeys.muteTabLocally, muteTabLocallyEl.checked ? "1" : "0");
-  document.addEventListener("visibilitychange", streamer.refreshScreenWakeLock);
   navigator.mediaDevices?.addEventListener("devicechange", ui.refreshDevices);
 }
 

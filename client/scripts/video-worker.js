@@ -1,8 +1,10 @@
 const VIDEO_FRAME_HEADER_BYTES = 5;
 const H264_CLOCK_RATE = 90000;
+const KEYFRAME_INTERVAL_US = 1_000_000;
 const ANNEX_B_START_CODE = new Uint8Array([0, 0, 0, 1]);
 const MAX_ENCODER_QUEUE = 2;
 const SOURCE_BUFFER_FRAMES = 2;
+const UNFOCUSED_PREVIEW_FPS = 15;
 const AUDIO_CLOCK_GRACE_MS = 100;
 const AUDIO_CLOCK_KEYFRAME_GAP_MS = 1000;
 const BITRATE_HEADROOM = 0.85;
@@ -16,14 +18,15 @@ const QUANTIZER_HISTORY_SIZE = 64;
 class VideoRateControl {
   frameTimestamps = new Float64Array(QUANTIZER_HISTORY_SIZE);
   frameQuantizers = new Uint8Array(QUANTIZER_HISTORY_SIZE);
-  minQuantizer = 0; // Zero means no temporary block.
-  blockedUntil = 0;
 
-  reset(bitrate, frameRate, now, qp) {
+  constructor(bitrate, frameRate, now, qp) {
     this.budget = Math.floor(bitrate * BITRATE_HEADROOM);
     // A bit allowance, not a media queue. Leave room below the server's burst limit.
-    this.capacity = Math.max(this.budget * 0.5, this.budget / frameRate);
+    this.frameBudget = this.budget / frameRate;
+    this.capacity = Math.max(this.budget * 0.5, this.frameBudget);
     this.available = this.capacity;
+    this.resumeAt = 0;
+    this.skipped = 0;
     this.updatedAt = now;
     this.adjustedAt = now;
     this.smoothedBitrate = this.budget;
@@ -72,9 +75,22 @@ class VideoRateControl {
     this.updatedAt = now;
     this.available = Math.min(this.capacity, this.available + elapsed * this.budget) - bytes * 8;
     if (this.available < 0) {
-      this.blockFrame(timestamp, 1, now);
-      this.available = 0;
+      const framesOver = Math.ceil(-this.available / this.frameBudget);
+      this.blockFrame(timestamp, Math.min(6, framesOver), now);
+      // QP alone cannot bound the bitrate. Pay for the excess before encoding
+      // another frame; dropping an already encoded P-frame would break the GOP.
+      this.resumeAt = now - this.available * 1000 / this.budget;
     }
+  }
+
+  canSubmit() {
+    if (!this.resumeAt) return true;
+    if (performance.now() < this.resumeAt) {
+      this.skipped++;
+      return false;
+    }
+    this.resumeAt = 0;
+    return true;
   }
 
   update(actualBitrate, elapsed, now, canImprove) {
@@ -93,65 +109,50 @@ class VideoRateControl {
   }
 }
 
-let encoder = null;
-let canvas = null;
-let ctx = null;
-let sourceReader = null;
-let sourceGeneration = 0;
-let sourceBuffer = [];
-let sourceBufferReadyAt = 0;
-let renderedSourceFrame = false;
-let pacingTimer = 0;
-let scheduledFrameIndex = 0;
-let statsTimer = 0;
+// Each publication gets a fresh worker. Only the source can change in place.
 let closed = true;
-let failed = false;
+let commandQueue = Promise.resolve();
+let publisher, encoder, rateControl;
+let width, height, fps, bitrateLimit, maxFrameBytes;
 let networkPaused = false;
-let placeholder = false;
-let placeholderImage = null;
-let placeholderImageUrl = "";
-let width = 1280;
-let height = 720;
-let fps = 30;
-let bitrateLimit = 2000000;
-let maxFrameBytes;
-let oversizedFrames = 0;
+let avcHeader = null;
+let forceNextKeyframe = true;
+let lastKeyframeTimestampUs = -KEYFRAME_INTERVAL_US;
 // Null while synchronized; otherwise the earliest media timestamp for a recovery IDR.
 let retryKeyframeAtUs = null;
-const rateControl = new VideoRateControl();
-let keyframeInterval = 30;
-let framePeriodUs = 33333;
-let audioSampleRate = 48000;
+
+let preview, background, lastFrame;
+let previewPending = false;
+let previewHidden = false;
+let previewIntervalUs = 0;
+let nextPreviewUs = 0;
+let outputPath = "placeholder";
+let placeholderImage;
+let placeholder = true;
+let sampleHidden = false;
+let sourceReader = null;
+const sourceBuffer = [];
+let sourceBufferReadyAt = 0;
+let renderedSourceFrame = false;
+
+let pacingTimer = 0;
+let scheduledFrameIndex = 0;
+let lastFrameIndex = -1;
+let audioSampleRate;
 let audioClockMs = 0;
 let audioClockUpdatedAt = 0;
 let audioClockReady = false;
-let lastFrameIndex = -1;
-let lastTimestampUs = -1;
-let lastKeyframeTimestampUs = -2000000;
-let submitted = 0;
-let encoded = 0;
-let sourceFrames = 0;
-let sourceBufferDrops = 0;
-let queueDrops = 0;
-let repeatedFrames = 0;
-let encodedBytes = 0;
-let outputPath = "placeholder";
-let lastStatsAt = 0;
-let lastSubmitted = 0;
-let lastEncoded = 0;
-let lastSourceFrames = 0;
-let lastEncodedBytes = 0;
-let avcHeader = null;
-let forceNextKeyframe = false;
-let commandQueue = Promise.resolve();
+
+let statsTimer, lastStatsAt;
+let sourceFrames = 0, submitted = 0, encoded = 0, encodedBytes = 0;
+let sourceBufferDrops = 0, queueDrops = 0, repeatedFrames = 0, oversizedFrames = 0;
 
 function errorText(error) {
   return error && error.message ? error.message : String(error);
 }
 
 async function fail(error) {
-  if (failed) return;
-  failed = true;
+  if (closed) return;
   postMessage({ type: "error", message: errorText(error) });
   await closeAll();
 }
@@ -222,38 +223,47 @@ function sendVideoPacket(chunk, header) {
   chunk.copyTo(packet.subarray(VIDEO_FRAME_HEADER_BYTES + headerLength));
   encodedBytes += packet.byteLength;
   rateControl.record(packet.byteLength, performance.now(), chunk.timestamp);
-  postMessage({ type: "packet", packet: packet.buffer }, [packet.buffer]);
+  publisher.postMessage({ packet: packet.buffer, timestamp: chunk.timestamp, key }, [packet.buffer]);
 }
 
-function frameWidth(frame) {
-  return frame.displayWidth || frame.codedWidth || frame.width || width;
+function frameContext(canvas) {
+  const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true, colorSpace: "srgb" });
+  if (!ctx) throw new Error("OffscreenCanvas 2D context is not available.");
+  // Replace the entire opaque canvas, including black bars outside the image.
+  ctx.globalCompositeOperation = "copy";
+  return ctx;
 }
 
-function frameHeight(frame) {
-  return frame.displayHeight || frame.codedHeight || frame.height || height;
+function backgroundContext() {
+  // An extra surface is optional on devices with a tight GPU memory budget.
+  try { return frameContext(new OffscreenCanvas(width, height)); }
+  catch { return preview; }
 }
 
-function drawFrame(frame) {
-  const sourceWidth = frameWidth(frame);
-  const sourceHeight = frameHeight(frame);
+function drawFrame(ctx, frame) {
+  const sourceWidth = frame.displayWidth || frame.width;
+  const sourceHeight = frame.displayHeight || frame.height;
   const scale = Math.min(width / sourceWidth, height / sourceHeight);
   const drawWidth = Math.max(1, Math.round(sourceWidth * scale));
   const drawHeight = Math.max(1, Math.round(sourceHeight * scale));
   const x = Math.floor((width - drawWidth) / 2);
   const y = Math.floor((height - drawHeight) / 2);
-  if (drawWidth !== width || drawHeight !== height) {
-    ctx.fillStyle = "#000";
-    ctx.fillRect(0, 0, width, height);
-  }
   ctx.drawImage(frame, x, y, drawWidth, drawHeight);
 }
 
-function drawPlaceholder() {
-  if (placeholderImage) drawFrame(placeholderImage);
-  else {
-    ctx.fillStyle = "#000";
-    ctx.fillRect(0, 0, width, height);
-  }
+function setPreview(state) {
+  previewHidden = state === "hidden";
+  previewIntervalUs = state === "unfocused" ? Math.floor(1e6 / UNFOCUSED_PREVIEW_FPS) : 0;
+  nextPreviewUs = 0;
+  if (!previewHidden) refreshPreview(lastFrame?.timestamp);
+  if (state === "focused") background = null;
+}
+
+function refreshPreview(timestamp) {
+  if (!previewPending) return;
+  preview.drawImage(lastFrame, 0, 0);
+  previewPending = false;
+  nextPreviewUs = timestamp + previewIntervalUs;
 }
 
 async function loadPlaceholderImage(url) {
@@ -261,13 +271,7 @@ async function loadPlaceholderImage(url) {
   if (!("createImageBitmap" in self)) throw new Error("createImageBitmap is not available in worker.");
   const response = await fetch(url);
   if (!response.ok) throw new Error(`Video placeholder image failed to load: ${response.status}`);
-  const image = await createImageBitmap(await response.blob());
-  if (closed || url !== placeholderImageUrl) {
-    image.close();
-    return;
-  }
-  if (placeholderImage) placeholderImage.close();
-  placeholderImage = image;
+  return createImageBitmap(await response.blob());
 }
 
 function mediaTimeMs() {
@@ -280,18 +284,20 @@ function audioClockIsFresh() {
   return audioClockReady && performance.now() - audioClockUpdatedAt < AUDIO_CLOCK_GRACE_MS;
 }
 
-function syncAudioClock(timestampSamples) {
-  const samples = Number(timestampSamples);
+function syncAudioClock({ timestampSamples: samples, sentAt }) {
   if (!Number.isSafeInteger(samples) || samples < 0) return;
+  // Worker time origins differ. Ignore ticks queued while the encoder was stalled.
+  const updatedAt = sentAt - performance.timeOrigin;
+  if (performance.now() - updatedAt > AUDIO_CLOCK_GRACE_MS) return;
   const nextClockMs = (samples * 1000) / audioSampleRate;
   if (audioClockReady && nextClockMs <= audioClockMs) return;
-  const now = performance.now();
-  if (audioClockReady && now - audioClockUpdatedAt >= AUDIO_CLOCK_KEYFRAME_GAP_MS) {
+  if (audioClockReady && updatedAt - audioClockUpdatedAt >= AUDIO_CLOCK_KEYFRAME_GAP_MS) {
     forceNextKeyframe = true;
   }
   audioClockMs = nextClockMs;
-  audioClockUpdatedAt = now;
+  audioClockUpdatedAt = updatedAt;
   audioClockReady = true;
+  if (previewHidden && sampleHidden) postMessage({ type: "sample" });
   startCurrentOutput();
 }
 
@@ -300,55 +306,67 @@ function frameTimestampUs(frameIndex) {
 }
 
 function createOutputFrame(source, showPlaceholder, timestamp, duration) {
-  if (source) {
-    drawFrame(source);
-    outputPath = "normalized";
-  } else if (showPlaceholder) {
-    if (outputPath !== "placeholder") drawPlaceholder();
-    outputPath = "placeholder";
-  } else {
-    outputPath = "normalized";
+  const refresh = !previewHidden && timestamp >= nextPreviewUs;
+  if (lastFrame && !source && (!showPlaceholder || outputPath === "placeholder")) {
+    if (refresh) refreshPreview(timestamp);
+    return new VideoFrame(lastFrame, { timestamp, duration });
   }
-  return new VideoFrame(canvas, { timestamp, duration });
+
+  // Draw only once. Frames not due for preview bypass DOM compositing and the ambient blur.
+  lastFrame?.close();
+  const target = source && !refresh ? (background ??= backgroundContext()) : preview;
+  previewPending = target !== preview;
+  if (source || outputPath !== "placeholder") drawFrame(target, source || placeholderImage);
+  if (refresh) nextPreviewUs = timestamp + previewIntervalUs;
+  outputPath = source ? "normalized" : "placeholder";
+  lastFrame = new VideoFrame(target.canvas, { timestamp, duration });
+  return lastFrame;
 }
 
-function submitFrame(source, showPlaceholder, timestamp, duration, repeated = false) {
+function submitFrame(source, showPlaceholder, timestamp, duration) {
   if (closed || networkPaused || !encoder || encoder.state !== "configured") return false;
-  if (encoder.encodeQueueSize >= MAX_ENCODER_QUEUE) {
-    queueDrops++;
-    return false;
-  }
+  if (!rateControl.canSubmit()) return false;
 
   const frame = createOutputFrame(source, showPlaceholder, timestamp, duration);
   try {
     const keyFrame =
       retryKeyframeAtUs !== null ||
       forceNextKeyframe ||
-      timestamp - lastKeyframeTimestampUs >= keyframeInterval * framePeriodUs;
+      timestamp - lastKeyframeTimestampUs >= KEYFRAME_INTERVAL_US;
     encoder.encode(frame, { keyFrame, avc: { quantizer: rateControl.submit(timestamp) } });
     forceNextKeyframe = false;
     if (keyFrame) lastKeyframeTimestampUs = timestamp;
     if (retryKeyframeAtUs !== null) retryKeyframeAtUs = timestamp + KEYFRAME_RETRY_US;
-    if (repeated) repeatedFrames++;
+    if (!source && !showPlaceholder) repeatedFrames++;
     submitted++;
     return true;
   } finally {
-    frame.close();
+    if (frame !== lastFrame) frame.close();
   }
 }
 
 function clearPacingTimer() {
   clearTimeout(pacingTimer);
   pacingTimer = 0;
+  if (encoder?.ondequeue) encoder.ondequeue = null;
 }
 
 function scheduleNextFrame() {
-  if (closed || networkPaused || pacingTimer || !audioClockReady) return;
+  if (closed || networkPaused || pacingTimer || !audioClockReady || encoder.ondequeue) return;
   const elapsedMs = mediaTimeMs();
   const elapsedFrame = Math.ceil((elapsedMs * fps) / 1000);
   scheduledFrameIndex = Math.max(elapsedFrame, lastFrameIndex + 1);
   const delay = Math.max(0, (scheduledFrameIndex * 1000) / fps - elapsedMs);
   pacingTimer = setTimeout(runPacing, delay);
+}
+
+function onEncoderReady() {
+  if (this !== encoder || encoder.encodeQueueSize >= MAX_ENCODER_QUEUE) return;
+  encoder.ondequeue = null;
+  if (closed || networkPaused || !audioClockIsFresh()) return;
+  const current = Math.floor(mediaTimeMs() * fps / 1000);
+  queueDrops += Math.max(0, current - scheduledFrameIndex);
+  runPacing();
 }
 
 function runPacing() {
@@ -361,15 +379,17 @@ function runPacing() {
     pacingTimer = setTimeout(runPacing, Math.max(1, scheduledAtMs - elapsedMs));
     return;
   }
-  let frameIndex = Math.max(scheduledFrameIndex, Math.floor((elapsedMs * fps) / 1000), lastFrameIndex + 1);
-  let timestamp = frameTimestampUs(frameIndex);
-  while (timestamp <= lastTimestampUs) {
-    frameIndex++;
-    timestamp = frameTimestampUs(frameIndex);
+  const frameIndex = Math.max(scheduledFrameIndex, Math.floor((elapsedMs * fps) / 1000));
+  // An encoder slot can free up before the next deadline. Keep reading the
+  // bounded source buffer and recheck the audio clock instead of queuing work.
+  if (encoder.encodeQueueSize >= MAX_ENCODER_QUEUE) {
+    scheduledFrameIndex = frameIndex;
+    encoder.ondequeue = onEncoderReady;
+    return;
   }
+  const timestamp = frameTimestampUs(frameIndex);
   const duration = frameTimestampUs(frameIndex + 1) - timestamp;
   lastFrameIndex = frameIndex;
-  lastTimestampUs = timestamp;
   if (retryKeyframeAtUs !== null && timestamp < retryKeyframeAtUs) {
     scheduleNextFrame();
     return;
@@ -378,13 +398,12 @@ function runPacing() {
     !placeholder &&
     (renderedSourceFrame ||
       sourceBuffer.length >= SOURCE_BUFFER_FRAMES ||
-      mediaTimeMs() >= sourceBufferReadyAt);
+      elapsedMs >= sourceBufferReadyAt);
   // A paused file or image may have no next frame. Consume this one only after submission.
   const source = sourceReady ? sourceBuffer[0] : null;
   const showPlaceholder = placeholder || (!renderedSourceFrame && !source);
-  const repeated = !showPlaceholder && !source;
   try {
-    if (submitFrame(source, showPlaceholder, timestamp, duration, repeated) && source) {
+    if (submitFrame(source, showPlaceholder, timestamp, duration) && source) {
       sourceBuffer.shift().close();
       renderedSourceFrame = true;
     }
@@ -398,20 +417,25 @@ function runPacing() {
 function startCurrentOutput() {
   if (closed || networkPaused) return;
   if (!placeholder && !renderedSourceFrame && sourceBuffer.length === 0) return;
-  scheduleNextFrame();
+  // Either a frame or an audio tick can beat a throttled timer to its deadline.
+  if (!pacingTimer) scheduleNextFrame();
+  else if (scheduledFrameIndex * 1000 <= mediaTimeMs() * fps) {
+    clearPacingTimer();
+    runPacing();
+  }
 }
 
 function clearSourceBuffer() {
   for (const frame of sourceBuffer) frame.close();
-  sourceBuffer = [];
+  sourceBuffer.length = 0;
 }
 
-function enterPlaceholder(start = true) {
+function enterPlaceholder() {
   clearSourceBuffer();
   renderedSourceFrame = false;
   placeholder = true;
   forceNextKeyframe = true;
-  if (start) startCurrentOutput();
+  startCurrentOutput();
 }
 
 function onSourceFrame(frame) {
@@ -431,40 +455,30 @@ function onSourceFrame(frame) {
 }
 
 async function stopSource() {
-  sourceGeneration++;
+  sampleHidden = false;
   const reader = sourceReader;
   sourceReader = null;
   if (reader) {
-    try {
-      await reader.cancel();
-    } catch (_) {}
-    try {
-      reader.releaseLock();
-    } catch (_) {}
+    try { await reader.cancel(); } catch {}
   }
 }
 
-async function readSource(reader, generation) {
+async function readSource(reader) {
   try {
-    while (!closed && generation === sourceGeneration) {
+    while (reader === sourceReader) {
       const { done, value } = await reader.read();
-      if (generation !== sourceGeneration) {
-        if (value) value.close();
+      if (reader !== sourceReader) {
+        value?.close();
         return;
       }
-      if (done || !value) break;
+      if (done) return enterPlaceholder();
       onSourceFrame(value);
     }
-    if (!closed && generation === sourceGeneration) enterPlaceholder();
   } catch (error) {
-    if (!closed && generation === sourceGeneration) await fail(error);
+    if (reader === sourceReader) await fail(error);
   } finally {
-    if (generation === sourceGeneration && sourceReader === reader) {
-      try {
-        reader.releaseLock();
-      } catch (_) {}
-      sourceReader = null;
-    }
+    if (reader === sourceReader) sourceReader = null;
+    reader.releaseLock();
   }
 }
 
@@ -481,13 +495,13 @@ function fileFrames(port) {
   }, { highWaterMark: 0 });
 }
 
-async function setSource(frames) {
+async function setSource(frames, fallback) {
   await stopSource();
   if (!placeholder) enterPlaceholder();
 
   sourceReader = (frames instanceof MessagePort ? fileFrames(frames) : frames).getReader();
-  const generation = ++sourceGeneration;
-  void readSource(sourceReader, generation);
+  sampleHidden = fallback;
+  void readSource(sourceReader);
   postMessage({ type: "source-ready" });
 }
 
@@ -500,32 +514,24 @@ async function usePlaceholder() {
 function postStats() {
   const now = performance.now();
   const elapsed = Math.max((now - lastStatsAt) / 1000, 0.001);
-  const submittedDelta = submitted - lastSubmitted;
-  const encodedDelta = encoded - lastEncoded;
-  const sourceDelta = sourceFrames - lastSourceFrames;
-  const byteDelta = encodedBytes - lastEncodedBytes;
-  const actualBitrate = (byteDelta * 8) / elapsed;
-  lastStatsAt = now;
-  lastSubmitted = submitted;
-  lastEncoded = encoded;
-  lastSourceFrames = sourceFrames;
-  lastEncodedBytes = encodedBytes;
-  if (!closed && !networkPaused && !placeholder && encodedDelta > 0) {
-    rateControl.update(actualBitrate, elapsed, now, encodedDelta >= fps * elapsed * 0.9);
+  const actualBitrate = (encodedBytes * 8) / elapsed;
+  if (!networkPaused && !placeholder && encoded > 0) {
+    rateControl.update(actualBitrate, elapsed, now, encoded >= fps * elapsed * 0.9);
   }
   postMessage({
     type: "stats",
     stats: {
       queueDrops,
+      budgetDrops: rateControl.skipped,
       oversizedFrames,
       maxFrameBytes,
       sourceBufferDrops,
       repeatedFrames,
-      submittedFps: submittedDelta / elapsed,
-      fps: encodedDelta / elapsed,
-      sourceFps: sourceDelta / elapsed,
+      submittedFps: submitted / elapsed,
+      fps: encoded / elapsed,
+      sourceFps: sourceFrames / elapsed,
       kbps: actualBitrate / 1000,
-      queue: encoder ? encoder.encodeQueueSize : 0,
+      queue: encoder.encodeQueueSize,
       path: outputPath,
       limitKbps: bitrateLimit / 1000,
       minQuantizer: rateControl.blockedMinimum(now),
@@ -533,6 +539,8 @@ function postStats() {
       quantizer: rateControl.quantizer,
     },
   });
+  lastStatsAt = now;
+  sourceFrames = submitted = encoded = encodedBytes = 0;
 }
 
 const H264_LEVELS = [
@@ -585,20 +593,10 @@ async function assertEncoderSupport(config) {
   }
 }
 
-function resetRateControl(qp) {
-  const now = performance.now();
-  rateControl.reset(bitrateLimit, fps, now, qp);
-  lastStatsAt = now;
-  lastSubmitted = submitted;
-  lastEncoded = encoded;
-  lastSourceFrames = sourceFrames;
-  lastEncodedBytes = encodedBytes;
-}
-
 function createEncoder(config) {
   const next = new VideoEncoder({
     output(chunk, metadata) {
-      if (closed) return;
+      if (closed || networkPaused) return;
       const description = metadata && metadata.decoderConfig && metadata.decoderConfig.description;
       avcHeader = avcDescriptionToAnnexB(description) || avcHeader;
       encoded++;
@@ -613,47 +611,15 @@ function createEncoder(config) {
 }
 
 async function init(message) {
-  await closeAll();
-  failed = false;
   closed = false;
-  networkPaused = false;
-  placeholder = true;
-  canvas = message.canvas;
-  width = canvas.width;
-  height = canvas.height;
+  width = message.canvas.width;
+  height = message.canvas.height;
   fps = message.fps;
   bitrateLimit = message.bitrate;
-  maxFrameBytes = message.maxFrameBytes;
-  oversizedFrames = 0;
-  retryKeyframeAtUs = null;
-  keyframeInterval = fps;
-  framePeriodUs = Math.round(1000000 / Math.max(1, fps));
   audioSampleRate = Number(message.audioSampleRate);
   if (!Number.isFinite(audioSampleRate) || audioSampleRate <= 0) {
     throw new Error("Audio clock sample rate is invalid.");
   }
-  audioClockMs = 0;
-  audioClockUpdatedAt = 0;
-  audioClockReady = false;
-  lastFrameIndex = -1;
-  lastTimestampUs = -1;
-  sourceBuffer = [];
-  sourceBufferReadyAt = 0;
-  renderedSourceFrame = false;
-  scheduledFrameIndex = 0;
-  lastKeyframeTimestampUs = -keyframeInterval * framePeriodUs;
-  submitted = 0;
-  encoded = 0;
-  sourceFrames = 0;
-  sourceBufferDrops = 0;
-  queueDrops = 0;
-  repeatedFrames = 0;
-  encodedBytes = 0;
-  outputPath = "placeholder";
-  resetRateControl(message.qp);
-  avcHeader = null;
-  forceNextKeyframe = true;
-  placeholderImageUrl = message.placeholderUrl || "";
 
   if (!("VideoEncoder" in self) || !("VideoFrame" in self)) {
     throw new Error("Native H.264 WebCodecs video encoder is not available in worker.");
@@ -664,62 +630,55 @@ async function init(message) {
 
   const config = encoderConfig(width, height, fps, bitrateLimit);
   await assertEncoderSupport(config);
-  ctx = canvas.getContext("2d", {
-    alpha: false,
-    desynchronized: true,
-    colorSpace: "srgb",
-  });
-  if (!ctx) throw new Error("OffscreenCanvas 2D context is not available.");
+  preview = frameContext(message.canvas);
+  placeholderImage = await loadPlaceholderImage(message.placeholderUrl);
+  drawFrame(preview, placeholderImage);
   encoder = createEncoder(config);
-  await loadPlaceholderImage(placeholderImageUrl);
-  drawPlaceholder();
-  syncAudioClock(message.audioClockSamples);
+  lastStatsAt = performance.now();
+  rateControl = new VideoRateControl(bitrateLimit, fps, lastStatsAt, message.qp);
+  publisher = message.port;
+  publisher.onmessage = ({ data }) => {
+    if (closed) return;
+    if (data.type === "audio-clock") syncAudioClock(data);
+    else if (data.type === "transport-pause") {
+      networkPaused = true;
+      clearPacingTimer();
+      rateControl.setQuantizer(rateControl.quantizer + 2, performance.now());
+    } else if (data.type === "transport-resume") {
+      maxFrameBytes = data.maxFrameBytes;
+      networkPaused = false;
+      forceNextKeyframe = true;
+      audioClockReady = false;
+      clearPacingTimer();
+    }
+  };
   statsTimer = setInterval(postStats, 1000);
   postMessage({ type: "ready" });
 }
 
 async function closeAll() {
+  if (closed) return;
   closed = true;
-  networkPaused = false;
+  publisher?.close();
   clearPacingTimer();
   clearInterval(statsTimer);
-  statsTimer = 0;
   await stopSource();
   clearSourceBuffer();
-  if (placeholderImage) {
-    placeholderImage.close();
-    placeholderImage = null;
-  }
-  const currentEncoder = encoder;
-  encoder = null;
-  if (currentEncoder) {
-    try {
-      await currentEncoder.flush();
-    } catch (_) {}
-    try {
-      currentEncoder.close();
-    } catch (_) {}
-  }
-  canvas = null;
-  ctx = null;
+  // No consumer remains for queued frames, so close without flushing.
+  if (encoder && encoder.state !== "closed") encoder.close();
+  placeholderImage?.close();
+  lastFrame?.close();
 }
 
 async function handleMessage(message) {
   if (message.type === "init") {
     await init(message);
+  } else if (message.type === "preview" && !closed) {
+    setPreview(message.state);
   } else if (message.type === "source" && !closed) {
-    await setSource(message.frames);
+    await setSource(message.frames, message.sampleHidden);
   } else if (message.type === "placeholder" && !closed) {
     await usePlaceholder();
-  } else if (message.type === "transport-pause" && !closed) {
-    networkPaused = true;
-    clearPacingTimer();
-  } else if (message.type === "transport-resume" && !closed) {
-    networkPaused = false;
-    forceNextKeyframe = true;
-    startCurrentOutput();
-  } else if (message.type === "audio-clock" && !closed) {
-    syncAudioClock(message.timestampSamples);
   } else if (message.type === "close") {
     await closeAll();
     postMessage({ type: "closed" });

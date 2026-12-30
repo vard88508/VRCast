@@ -10,8 +10,24 @@ export function createStreamer(app) {
   const audioWorkletUrl = new URL("audio-worklet.js", import.meta.url);
   const aacWorkerUrl = new URL("aac-worker.js", import.meta.url);
   const maxAudioBufferedBlocks = 6;
-  const maxAudioPacketAgeSamples = config.sampleRate / 2;
   let pendingChange = null;
+
+  function resumeAudio() {
+    const session = app.active;
+    if (!session || session.resuming) return;
+    const context = session.audioContext;
+    if (context.state !== "suspended" && context.state !== "interrupted") return;
+    session.resuming = context.resume().catch(() => {
+      // Some browsers only allow resuming once the page becomes visible again.
+    }).finally(() => { session.resuming = null; });
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden || !app.active) return;
+    resumeAudio();
+    void refreshScreenWakeLock();
+    ui.updateStreamStatus();
+  });
 
   async function requestScreenWakeLock() {
     if (!("wakeLock" in navigator)) return null;
@@ -180,13 +196,12 @@ export function createStreamer(app) {
     } catch (_) {}
   }
 
-  async function createCaptureNode(audioContext, onBlock) {
+  async function createCaptureNode(audioContext, publisher) {
     await withTimeout(
       audioContext.audioWorklet.addModule(audioWorkletUrl),
       10000,
       "Audio worklet loading timeout",
     );
-
     const node = new AudioWorkletNode(audioContext, "capture-processor", {
       numberOfInputs: 1,
       numberOfOutputs: 1,
@@ -194,161 +209,96 @@ export function createStreamer(app) {
       processorOptions: {
         frames: config.framesPerChunk,
         channels: config.channels,
+        maxPending: maxAudioBufferedBlocks,
       },
     });
-    node.port.onmessage = (event) => {
-      const block = event.data;
-      onBlock(block.pcm, block.timestamp);
-    };
+    publisher.attach("capture", node.port);
     return node;
   }
 
   async function supportsNativeAac(mode) {
     if (!window.isSecureContext || !window.Worker || !window.AudioEncoder || !window.AudioData) return false;
-    let encoder;
+    let probe;
     try {
-      encoder = createAacEncoder(mode);
-      await withTimeout(encoder.ready, 4500, "AAC probe timed out");
+      probe = createPublisher(mode);
+      await withTimeout(probe.ready, 4500, "AAC probe timed out");
       return true;
     } catch {
       return false;
     } finally {
-      encoder?.close();
+      probe?.close();
     }
   }
 
-  function createAacEncoder(encoderMode, onPacket, onError) {
+  function createPublisher(encoderMode, stream, onFailure, onListeners) {
     const worker = new Worker(aacWorkerUrl, { type: "module" });
-    let closed = false;
-    let readySettled = false;
-    let rejectReady = null;
-    let pendingBlocks = 0;
-    let codecQueue = 0;
-    let droppedBlocks = 0;
-    let encodedFrames = 0;
-    let encodedBytes = 0;
-    let statsAt = performance.now();
-    let statsFrames = 0;
-    let statsBytes = 0;
-    let currentEncodedFps = 0;
-    let currentEncodedKbps = 0;
-    let name = "Loading AAC";
-    let detail = "";
-
+    let closed = false, started = false;
+    let stats = {}, shutdownTimer, resolveReady, rejectReady;
+    const ready = new Promise((resolve, reject) => {
+      resolveReady = resolve;
+      rejectReady = reject;
+    });
     function fail(error) {
       if (closed) return;
-      if (!readySettled) {
-        readySettled = true;
-        rejectReady(error);
-      } else onError?.(error);
+      if (started) onFailure?.(error);
+      else rejectReady(error);
     }
-
-    const ready = new Promise((resolve, reject) => {
-      rejectReady = reject;
-      worker.onmessage = (event) => {
-        const message = event.data;
-        if (message.type === "ready") {
-          name = message.name || name;
-          detail = message.detail || "";
-          readySettled = true;
-          resolve({ name, detail });
-        } else if (message.type === "packet") {
-          encodedFrames++;
-          encodedBytes += message.bytes;
-          codecQueue = Number(message.queue) || 0;
-          onPacket(message.packet, message.timestamp);
-        } else if (message.type === "consumed") {
-          pendingBlocks = Math.max(0, pendingBlocks - 1);
-          codecQueue = Number(message.queue) || 0;
-        } else if (message.type === "error") {
-          fail(new Error(message.message || "AAC worker failed."));
+    function terminate() {
+      clearTimeout(shutdownTimer);
+      worker.terminate();
+    }
+    worker.onerror = event => fail(new Error(event.message || "Publisher worker failed."));
+    worker.onmessage = ({ data }) => {
+      if (data.type === "closed") return terminate();
+      if (closed) return;
+      switch (data.type) {
+        case "ready":
+          started = true;
+          stats = { name: data.name, detail: data.detail };
+          resolveReady();
+          break;
+        case "listeners": onListeners(data.listeners); break;
+        case "stats":
+          stats = data.stats;
+          if (app.active?.publisher === publisher && !document.hidden) ui.updateStreamStatus();
+          break;
+        case "error": {
+          const message = data.code === 4409 ? ui.tr("streamIdInUse") : data.message;
+          const hint = data.code === 1006 ? " " + ui.tr("abnormalCloseHint") : "";
+          fail(new Error(message + hint));
+          break;
         }
-      };
-      worker.onerror = event => fail(new Error(event.message || "AAC worker failed."));
-      worker.postMessage({
-        type: "init",
-        sampleRate: config.sampleRate,
-        channels: config.channels,
-        bitrate: encoderMode.bitrate,
-        expectedAacConfigHex: config.expectedAacConfigHex,
-        native: encoderMode.native,
-      });
-    });
-
-    return {
+      }
+    };
+    const publisher = {
       ready,
-      encode(buffer, timestampSamples) {
-        if (closed || pendingBlocks + codecQueue >= maxAudioBufferedBlocks) {
-          droppedBlocks++;
-          return;
-        }
-        pendingBlocks++;
-        worker.postMessage({ type: "encode", pcm: buffer, timestampSamples }, [buffer]);
-      },
-      recordDrop() {
-        droppedBlocks++;
+      get open() { return started && !closed; },
+      stats: () => stats,
+      attach(type, port) {
+        if (closed) throw new Error("Publisher is closed.");
+        worker.postMessage({ type, port }, [port]);
       },
       close() {
         if (closed) return;
         closed = true;
-        const error = new Error("AAC encoder closed.");
-        if (!readySettled) {
-          readySettled = true;
-          rejectReady(error);
-        }
-        worker.terminate();
-      },
-      stats() {
-        const now = performance.now();
-        const elapsed = Math.max((now - statsAt) / 1000, 0.001);
-        if (elapsed >= 0.25) {
-          currentEncodedFps = (encodedFrames - statsFrames) / elapsed;
-          currentEncodedKbps = ((encodedBytes - statsBytes) * 8) / 1000 / elapsed;
-          statsAt = now;
-          statsFrames = encodedFrames;
-          statsBytes = encodedBytes;
-        }
-        return {
-          name,
-          detail,
-          encodedFrames,
-          encodedFps: currentEncodedFps,
-          encodedKbps: currentEncodedKbps,
-          queue: pendingBlocks + codecQueue,
-          dropped: droppedBlocks,
-        };
+        if (!started) rejectReady(new Error("Stream connection cancelled."));
+        if (!stream || !started) return terminate();
+        worker.postMessage({ type: "close" });
+        shutdownTimer = setTimeout(terminate, 1000);
       },
     };
-  }
-
-  function audioTimestampIsStale(session, sourceTimestamp) {
-    if (!Number.isInteger(sourceTimestamp)) return false;
-    const currentTimestamp = Math.round(session.audioContext.currentTime * config.sampleRate) >>> 0;
-    const age = (currentTimestamp - (sourceTimestamp >>> 0)) >>> 0;
-    return age < 0x80000000 && age > maxAudioPacketAgeSamples;
-  }
-
-  function sendAudioPacket(session, packet, sourceTimestamp) {
-    if (!session || app.active !== session) return;
-    if (audioTimestampIsStale(session, sourceTimestamp) || !session.transport.sendAudio(packet))
-      session.encoder.recordDrop();
-    else session.audioPacketsSent++;
-  }
-
-  function encodeAudioBlock(session, buffer, timestampSamples) {
-    if (!session || app.active !== session) return;
-    if (!Number.isSafeInteger(timestampSamples) || timestampSamples < 0) return;
-    const audioClockSamples = timestampSamples + config.framesPerChunk;
-    if (audioClockSamples > session.audioClockSamples) {
-      session.audioClockSamples = audioClockSamples;
-      session.video?.syncAudioClock(audioClockSamples);
-    }
-    if (audioTimestampIsStale(session, timestampSamples)) {
-      session.encoder.recordDrop();
-      return;
-    }
-
-    session.encoder.encode(buffer, timestampSamples);
+    worker.postMessage({
+      type: "init",
+      sampleRate: config.sampleRate,
+      channels: config.channels,
+      framesPerChunk: config.framesPerChunk,
+      maxPending: maxAudioBufferedBlocks,
+      bitrate: encoderMode.bitrate,
+      expectedAacConfigHex: config.expectedAacConfigHex,
+      native: encoderMode.native,
+      ...stream,
+    });
+    return publisher;
   }
 
   function disposeSource(source, stopTracks = true) {
@@ -527,8 +477,7 @@ export function createStreamer(app) {
 
     let mediaStream = options.stream;
     let audioContext = null;
-    let transport = null;
-    let encoder = null;
+    let publisher = null;
     let session = null;
     let startupError = null;
     let listeners = 0;
@@ -538,8 +487,7 @@ export function createStreamer(app) {
     }
     function cancelSetup() {
       if (session) return;
-      encoder?.close();
-      transport?.close(3000, "start cancelled");
+      publisher?.close();
       closeAudioContext(audioContext);
     }
     restartSignal?.addEventListener("abort", cancelSetup);
@@ -548,28 +496,18 @@ export function createStreamer(app) {
       if (!window.isSecureContext) throw new Error(ui.tr("streamRequiresHttps"));
       if (!mediaStream && kind) mediaStream = await requestSource(kind, options, quality);
       restartSignal?.throwIfAborted();
-      encoder = createAacEncoder(
-        encoderMode,
-        (packet, timestamp) => sendAudioPacket(session, packet, timestamp),
-        onFailure,
-      );
-      const [encoderInfo, { openPublisher }] = await Promise.all([
-        withTimeout(encoder.ready, 10000, "Audio encoder initialization timeout"),
-        import("./publisher.js"),
-      ]);
-      restartSignal?.throwIfAborted();
-      transport = openPublisher(app.wsUrlForCode(code), quality ? { mode, video_quality: quality.id } : { mode }, {
-        tr: ui.tr,
-        onFailure,
-        onListeners(count) {
-          listeners = count;
-          if (app.active === session && session) {
-            session.streamListeners = count;
-            ui.updateStreamStatus();
-          }
-        },
+      publisher = createPublisher(encoderMode, {
+        url: app.wsUrlForCode(code),
+        settings: quality ? { mode, video_quality: quality.id } : { mode },
+        videoBitrate: quality?.bitrate,
+      }, onFailure, count => {
+        listeners = count;
+        if (app.active === session && session) {
+          session.streamListeners = count;
+          if (!document.hidden) ui.updateStreamStatus();
+        }
       });
-      const maxFrameBytes = await transport.ready;
+      await withTimeout(publisher.ready, 20000, "Stream initialization timeout");
       restartSignal?.throwIfAborted();
 
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
@@ -579,9 +517,7 @@ export function createStreamer(app) {
           `AudioContext returned ${audioContext.sampleRate} Hz, expected ${config.sampleRate} Hz.`,
         );
       }
-      const captureNode = await createCaptureNode(audioContext, (buffer, timestamp) => {
-        encodeAudioBlock(session, buffer, timestamp);
-      });
+      const captureNode = await createCaptureNode(audioContext, publisher);
       restartSignal?.throwIfAborted();
       const mixer = audioContext.createGain();
       mixer.channelCount = config.channels;
@@ -589,37 +525,33 @@ export function createStreamer(app) {
       mixer.channelInterpretation = "speakers";
       const monitor = audioContext.createGain();
       monitor.gain.value = config.monitorOutputGain;
-      if (startupError || !transport.open) {
+      if (startupError || !publisher.open) {
         throw startupError || new Error("Stream connection closed during setup.");
       }
 
       session = {
         mode,
         videoQuality: quality,
-        maxFrameBytes,
         audioContext,
-        transport,
+        publisher,
         encoderMode,
-        encoder,
-        audioClockSamples: Math.round(audioContext.currentTime * config.sampleRate),
-        audioPacketsSent: 0,
         video: null,
         mixer,
         captureNode,
         monitor,
         wakeLock: null,
-        statsTimer: null,
         sources: {},
         streamListeners: listeners,
       };
       app.active = session;
+      captureNode.onprocessorerror = () => onFailure(new Error("Audio capture processor failed."));
       setMediaSessionPlaying(true);
       mixer.connect(captureNode);
       captureNode.connect(monitor);
       monitor.connect(audioContext.destination);
       await withTimeout(audioContext.resume(), 10000, "Audio context start timeout");
       if (app.active !== session) throw new Error("Stream start cancelled.");
-      session.audioClockSamples = Math.round(audioContext.currentTime * config.sampleRate);
+      audioContext.onstatechange = resumeAudio;
       if (kind) {
         await installSource(session, kind, mediaStream, options);
         mediaStream = null; // The session now owns the source.
@@ -627,11 +559,8 @@ export function createStreamer(app) {
       if (mode === "video" && !session.video) await setSessionVideo(session);
       if (app.active !== session) throw new Error("Stream start cancelled.");
       ui.setStreamingControls(true);
-      ui.updateStreamStatus(encoderInfo);
+      ui.updateStreamStatus();
       void refreshScreenWakeLock();
-      session.statsTimer = setInterval(() => {
-        if (app.active === session) ui.updateStreamStatus(session.encoder.stats());
-      }, 1000);
       return true;
     } catch (error) {
       const handled = Boolean(session && app.active !== session);
@@ -708,10 +637,8 @@ export function createStreamer(app) {
     if (updateControls) ui.setStreamingControls(false);
     if (!current) return;
 
-    if (current.statsTimer) clearInterval(current.statsTimer);
-    current.transport.close();
-    current.captureNode.port.onmessage = null;
-    current.captureNode.port.close();
+    current.publisher.close();
+    current.audioContext.onstatechange = null;
     try {
       current.captureNode.disconnect();
     } catch (_) {}
@@ -724,9 +651,6 @@ export function createStreamer(app) {
     for (const source of Object.values(current.sources)) disposeSource(source, stopStreams);
     try {
       current.video && current.video.close();
-    } catch (_) {}
-    try {
-      current.encoder.close();
     } catch (_) {}
     if (current.wakeLock) {
       void current.wakeLock.release().catch(() => {});
@@ -755,7 +679,6 @@ export function createStreamer(app) {
     start,
     stop,
     supportsNativeAac,
-    refreshScreenWakeLock,
     addOrReplaceSource,
     removeSource,
     applyAudioSourceSettings,

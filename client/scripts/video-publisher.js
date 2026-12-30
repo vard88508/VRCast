@@ -15,19 +15,25 @@ async function constrainTrack(track, quality) {
   }
 }
 
-// Owns the preview canvas, worker and cloned capture track; never the original source.
+// The mixer owns the original tracks, including while the preview is hidden.
 export async function openVideoPublisher(session, source, createCanvas, onFailure) {
-  const { videoQuality: quality, transport } = session;
+  const { videoQuality: quality, publisher } = session;
   const output = createCanvas(quality.width, quality.height);
   let worker;
   try { worker = new Worker(workerUrl); }
   catch (error) { output.remove(); throw error; }
 
   let input = null, revision = 0, pendingSource = null;
-  let finishInit, rejectInit, initTimer, unwatch;
+  let finishInit, rejectInit, initTimer;
   let closing, finishClose, closeTimer;
-  let networkDrops = 0;
+  const link = new MessageChannel();
+  const events = new AbortController();
   let stats = { kbps: 0, fps: 0, queue: 0, path: "placeholder" };
+
+  function updatePreview() {
+    const state = document.hidden ? "hidden" : document.hasFocus() ? "focused" : "unfocused";
+    worker.postMessage({ type: "preview", state });
+  }
 
   function finishSource(error) {
     if (!pendingSource) return;
@@ -47,11 +53,12 @@ export async function openVideoPublisher(session, source, createCanvas, onFailur
   function close() {
     if (closing) return closing;
     closing = new Promise(resolve => { finishClose = resolve; });
+    events.abort();
     revision++;
     input?.close();
     input = null;
     output.remove();
-    unwatch?.();
+    link.port1.close();
     clearTimeout(initTimer);
     finishSource(new Error("Video worker is closed."));
     try {
@@ -77,13 +84,11 @@ export async function openVideoPublisher(session, source, createCanvas, onFailur
       case "ready":
         if (!finishInit) break;
         clearTimeout(initTimer);
-        unwatch = transport.watchVideoPressure(paused =>
-          worker.postMessage({ type: paused ? "transport-pause" : "transport-resume" }));
         finishInit();
         finishInit = rejectInit = null;
         break;
       case "source-ready": finishSource(); break;
-      case "packet": if (!transport.sendVideo(data.packet)) networkDrops++; break;
+      case "sample": input?.sampleHidden?.(); break;
       case "stats": stats = data.stats; break;
       case "error": fail(new Error(data.message || "Video worker failed.")); break;
     }
@@ -108,9 +113,11 @@ export async function openVideoPublisher(session, source, createCanvas, onFailur
       if (next.file?.media) {
         candidate = fileVideoInput(next.file.media);
       } else {
-        const track = next.mediaStream.getVideoTracks()[0]?.clone();
-        if (!track) throw new Error("Selected source has no video track.");
-        candidate = { track, close: () => track.stop() };
+        const original = next.mediaStream.getVideoTracks()[0];
+        if (!original) throw new Error("Selected source has no video track.");
+        // Keep a single frame-rate adapter on the shared display.
+        const track = next.kind === "video" ? original : original.clone();
+        candidate = { track, close() { if (track !== original) track.stop(); } };
         try { track.contentHint = "motion"; } catch {}
         await constrainTrack(track, quality);
         if (change !== revision) return false;
@@ -123,7 +130,7 @@ export async function openVideoPublisher(session, source, createCanvas, onFailur
         pendingSource = { resolve, reject, timer };
       });
       pendingSource.promise = ack;
-      try { worker.postMessage({ type: "source", frames }, [frames]); }
+      try { worker.postMessage({ type: "source", frames, sampleHidden: !!candidate.sampleHidden }, [frames]); }
       catch (error) { finishSource(error); }
       await ack;
       if (change !== revision) return false;
@@ -136,12 +143,6 @@ export async function openVideoPublisher(session, source, createCanvas, onFailur
     }
   }
 
-  function syncAudioClock(timestampSamples) {
-    if (closing) return;
-    input?.sampleHidden?.();
-    worker.postMessage({ type: "audio-clock", timestampSamples });
-  }
-
   try {
     await new Promise((resolve, reject) => {
       finishInit = resolve;
@@ -149,23 +150,31 @@ export async function openVideoPublisher(session, source, createCanvas, onFailur
       initTimer = setTimeout(() => fail(new Error("Video encoder initialization timeout")), 10000);
       const canvas = output.transferControlToOffscreen();
       worker.postMessage({
-        type: "init", canvas, maxFrameBytes: session.maxFrameBytes,
+        type: "init", canvas,
         fps: quality.fps, bitrate: quality.bitrate, qp: quality.qp, audioSampleRate: session.audioContext.sampleRate,
-        audioClockSamples: session.audioClockSamples, placeholderUrl,
-      }, [canvas]);
+        port: link.port2, placeholderUrl,
+      }, [canvas, link.port2]);
     });
-    if (!transport.open || (source && !await setSource(source))) throw new Error("Video start cancelled.");
-    syncAudioClock(session.audioClockSamples);
+    const { signal } = events;
+    window.addEventListener("focus", updatePreview, { signal });
+    window.addEventListener("blur", updatePreview, { signal });
+    document.addEventListener("visibilitychange", updatePreview, { signal });
+    updatePreview();
+    if (!publisher.open || (source && !await setSource(source))) throw new Error("Video start cancelled.");
+    publisher.attach("video", link.port1);
     return {
-      setSource, placeholder, close, syncAudioClock,
+      setSource, placeholder, close,
       stats(detailed) {
         if (!detailed) return stats;
         const settings = input?.track?.getSettings() || {};
         const processor = input?.processor;
-        return { ...stats, networkDrops, networkPaused: transport.congested,
+        return {
+          ...stats,
+          displaySurface: settings.displaySurface, trackStats: input?.track?.stats?.toJSON?.(),
           trackWidth: settings.width, trackHeight: settings.height, trackFps: settings.frameRate,
           trackResizeMode: settings.resizeMode,
-          processorTotalFrames: processor?.totalFrames, processorDiscardedFrames: processor?.discardedFrames };
+          processorTotalFrames: processor?.totalFrames, processorDiscardedFrames: processor?.discardedFrames,
+        };
       },
     };
   } catch (error) {
@@ -230,7 +239,10 @@ function fileVideoInput(media) {
       capture.getTracks().forEach(follow);
       return input;
     }
-    const paint = () => { snapshot(); callback = media.requestVideoFrameCallback(paint); };
+    const paint = () => {
+      if (!document.hidden) snapshot();
+      callback = media.requestVideoFrameCallback(paint);
+    };
     callback = media.requestVideoFrameCallback(paint);
     // Without element capture, hidden tabs can still sample on the mixer's audio clock.
     input.sampleHidden = () => {

@@ -96,7 +96,16 @@ class CaptureProcessor extends AudioWorkletProcessor {
     const config = options.processorOptions || {};
     this.frames = config.frames || 1024;
     this.channels = config.channels || 2;
-    this.pcm = new Float32Array(this.frames * this.channels);
+    // Transfer a bounded pool to the encoder. A stalled worker must never
+    // leave seconds of PCM waiting in a MessagePort.
+    const block = () => new Float32Array(this.frames * this.channels);
+    this.pcm = block();
+    this.free = Array.from({ length: config.maxPending }, block);
+    this.dropped = 0;
+    this.port.onmessage = ({ data }) => {
+      if (data === null) this.port.postMessage(null); // Mark the end of stale blocks after a stall.
+      else this.free.push(data);
+    };
     this.offset = 0;
     this.timestamp = 0;
   }
@@ -131,11 +140,12 @@ class CaptureProcessor extends AudioWorkletProcessor {
 
       if (this.offset === this.frames) {
         const pcm = this.pcm;
-        this.port.postMessage(
-          { pcm: pcm.buffer, timestamp: this.timestamp },
-          [pcm.buffer]
-        );
-        this.pcm = new Float32Array(this.frames * this.channels);
+        if (this.free.length) {
+          this.pcm = this.free.pop();
+          this.port.postMessage({ pcm, timestamp: this.timestamp, dropped: this.dropped }, [pcm.buffer]);
+        } else {
+          this.dropped++;
+        }
         this.offset = 0;
       }
     }

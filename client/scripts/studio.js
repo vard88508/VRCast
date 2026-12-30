@@ -689,14 +689,14 @@ function createStreamStats(app, tr) {
   const listeners = document.querySelector(".session-listeners");
 
   function videoFpsLabel(value) {
-    return Number.isFinite(value) && value > 0 ? value.toFixed(1) : "-";
+    return Number.isFinite(value) ? value.toFixed(1) : "-";
   }
 
   function statsSection(title, lines) {
     return `[${title}]\n${lines.join("\n")}`;
   }
 
-  function audioStatsSection(info, session) {
+  function audioStatsSection(info) {
     const lines = [`Encoder: ${info.name}`];
     if (info.detail) lines.push(`Configuration: ${info.detail}`);
     if (Number.isFinite(info.encodedKbps)) {
@@ -708,20 +708,27 @@ function createStreamStats(app, tr) {
         `Encoder queue: ${info.queue} frames`,
         `Dropped to stay live: ${info.dropped || 0} frames`,
         `Encoded frames: ${info.encodedFrames}`,
-        `Packets sent to WebSocket: ${session.audioPacketsSent}`,
+        `Packets sent to WebSocket: ${info.audioPacketsSent}`,
       );
     }
     return statsSection("AUDIO", lines);
   }
 
-  function videoStatsSection(video, quality) {
+  function videoStatsSection(video, quality, publisher) {
     const path = video.path === "normalized" ? "normalized canvas" : "placeholder canvas";
     const captureSize =
       video.trackWidth > 0 && video.trackHeight > 0 ? `${video.trackWidth}×${video.trackHeight}` : "unknown";
-    const { processorTotalFrames, processorDiscardedFrames } = video;
-    const processorStats = Number.isFinite(processorTotalFrames) && Number.isFinite(processorDiscardedFrames)
-      ? [`Capture processor: ${processorTotalFrames} frames received, ${processorDiscardedFrames} discarded`]
-      : [];
+    const { processorTotalFrames, processorDiscardedFrames, trackStats } = video;
+    const surface = video.displaySurface ? ` (${video.displaySurface})` : "";
+    const captureStats = [];
+    if (trackStats?.totalFrames > 0) {
+      const { totalFrames, deliveredFrames, discardedFrames } = trackStats;
+      const dropped = totalFrames - deliveredFrames - discardedFrames;
+      captureStats.push(`Browser capture: ${deliveredFrames} delivered, ${discardedFrames} filtered for FPS, ${dropped} dropped`);
+    }
+    if (Number.isFinite(processorTotalFrames) && Number.isFinite(processorDiscardedFrames)) {
+      captureStats.push(`Capture processor: ${processorTotalFrames} frames received, ${processorDiscardedFrames} discarded`);
+    }
     return statsSection("VIDEO", [
       "Codec: H.264",
       `Rate control: adaptive quantizer (QP ${video.quantizer ?? "-"}, limit ${video.limitKbps?.toFixed(0) || "-"} kbps)`,
@@ -729,8 +736,8 @@ function createStreamStats(app, tr) {
       `Oversized frames dropped: ${video.oversizedFrames || 0} (limit: ${video.maxFrameBytes ?? "-"} bytes)`,
       `Quantizer adjustments: ${video.quantizerAdjustments || 0}`,
       `Output: ${quality.width}×${quality.height} @ ${quality.fps} FPS`,
-      `Capture track: ${captureSize} @ ${videoFpsLabel(video.trackFps)} FPS (${video.trackResizeMode || "unknown"})`,
-      ...processorStats,
+      `Capture track${surface}: ${captureSize} @ ${videoFpsLabel(video.trackFps)} FPS (${video.trackResizeMode || "unknown"})`,
+      ...captureStats,
       `Pipeline: dedicated worker, ${path}`,
       `Bitrate: ${video.kbps.toFixed(0)} kbps`,
       `Captured: ${videoFpsLabel(video.sourceFps)} FPS`,
@@ -738,35 +745,34 @@ function createStreamStats(app, tr) {
       `Encoded: ${videoFpsLabel(video.fps)} / ${quality.fps.toFixed(1)} FPS`,
       `Encoder queue: ${video.queue} frames`,
       `Encoder queue drops: ${video.queueDrops || 0}`,
+      `Skipped for bitrate limit: ${video.budgetDrops || 0}`,
       `Capture buffer drops: ${video.sourceBufferDrops || 0}`,
-      `Network backpressure: ${video.networkPaused ? "paused" : "ready"} (${video.networkDrops || 0} frames dropped)`,
-      `Repeated during capture stalls: ${video.repeatedFrames || 0}`,
+      `Network backpressure: ${publisher.networkPaused ? "paused" : "ready"} (${publisher.videoDrops || 0} frames dropped)`,
+      `Repeated when no new frame arrived: ${video.repeatedFrames || 0}`,
     ]);
   }
 
   function detailText(session, info, video) {
     const { encoderMode, videoQuality } = session;
     const audioFormat = `${encoderMode.native ? "Native" : "WASM"} · ${encoderMode.bitrate / 1000} kbps`;
-    const browserState = document.hidden ? "Hidden/minimized; encoding may be throttled" : "Visible";
+    const browserState = document.hidden ? "Hidden" : document.hasFocus() ? "Visible (focused)" : "Visible (unfocused)";
     const general = statsSection("GENERAL", [
       `Stream format: ${videoQuality ? audioFormat + " · " + videoQuality.label : audioFormat}`,
       `Browser tab: ${browserState}`,
-      `WebSocket queue: ${(session.transport.bufferedAmount / 1024).toFixed(0)} KB`,
+      `WebSocket queue: ${((info.bufferedAmount || 0) / 1024).toFixed(0)} KB`,
     ]);
-    const sections = [general, audioStatsSection(info, session)];
-    if (video) sections.push(videoStatsSection(video, videoQuality));
+    const sections = [general, audioStatsSection(info)];
+    if (video) sections.push(videoStatsSection(video, videoQuality, info));
     return sections.join("\n\n");
   }
 
-  function update(info) {
+  function update() {
     const session = app.active;
     if (!session) return;
-    const audio = info || session.encoder.stats();
+    const audio = session.publisher.stats();
     const video = session.video?.stats(!panel.hidden);
-    bitrate.textContent =
-      Math.round(audio.encodedKbps ?? session.encoderMode.bitrate / 1000) +
-      Math.round(video?.kbps || 0) +
-      " kbps";
+    const audioKbps = audio.encodedKbps ?? session.encoderMode.bitrate / 1000;
+    bitrate.textContent = Math.round(audioKbps) + Math.round(video?.kbps || 0) + " kbps";
     listeners.textContent = session.streamListeners;
     if (!panel.hidden) text.textContent = detailText(session, audio, video);
   }

@@ -1,6 +1,6 @@
 const MEDIA_FRAME_HEADER_BYTES = 5;
+let publisher = null;
 
-let mode = "";
 let sampleRate = 48000;
 let channels = 2;
 let bitrate = 320000;
@@ -82,7 +82,7 @@ async function probeNativeAacEncoder(config) {
   let firstPacket = null;
   let configHex = "";
   let encoderError = null;
-  let finishProbe = null;
+  let finishProbe, timer;
   const probeDone = new Promise((resolve) => {
     finishProbe = resolve;
   });
@@ -117,8 +117,10 @@ async function probeNativeAacEncoder(config) {
         audioData.close();
       }
     }
-    await Promise.race([probeDone, new Promise((resolve) => setTimeout(resolve, 1500))]);
+    timer = setTimeout(finishProbe, 1500);
+    await probeDone;
   } finally {
+    clearTimeout(timer);
     try {
       encoder.close();
     } catch (_) {}
@@ -154,28 +156,24 @@ async function selectNativeAacConfig() {
   throw new Error(`all AAC configs unsupported (${reasons.join("; ")})`);
 }
 
-function float32ToS16View(buffer) {
-  const input = new Float32Array(buffer);
-  if (!nativeS16Scratch || nativeS16Scratch.length < input.length) {
-    nativeS16Scratch = new Int16Array(input.length);
-  }
-
+function float32ToS16View(input) {
   const output = nativeS16Scratch;
   for (let i = 0; i < input.length; i++) {
     const sample = input[i];
     output[i] = sample <= -1 ? -32768 : sample >= 1 ? 32767 : sample < 0 ? sample * 32768 : sample * 32767;
   }
-  return output.length === input.length ? output : output.subarray(0, input.length);
+  return output;
 }
 
-async function initNative() {
+async function initNative(framesPerChunk) {
   const { config, label } = await selectNativeAacConfig();
+  nativeBlockFrames = framesPerChunk;
+  nativeS16Scratch = new Int16Array(framesPerChunk * channels);
   // 32 capture blocks cover ~680 ms, longer than the 500 ms live packet budget.
   nativeCaptureTimes = new Float64Array(32);
   let configHex = "";
   const encoder = new AudioEncoder({
     output(chunk, metadata) {
-      if (mode !== "native") return;
       const description = metadata && metadata.decoderConfig && metadata.decoderConfig.description;
       if (description) configHex = bytesToHex(new Uint8Array(description));
 
@@ -192,45 +190,26 @@ async function initNative() {
         return;
       }
 
-      self.postMessage(
-        {
-          type: "packet",
-          packet: packet.buffer,
-          bytes: chunk.byteLength,
-          timestamp: rtpTimestamp,
-          queue: nativeEncoder ? nativeEncoder.encodeQueueSize : 0,
-        },
-        [packet.buffer],
-      );
+      publisher.audio(packet, rtpTimestamp);
     },
-    error(error) {
-      if (mode === "native") postError(error);
-    },
+    error: postError,
   });
 
   encoder.configure(config);
-  mode = "native";
   nativeEncoder = encoder;
-  self.postMessage({
-    type: "ready",
-    name: "Native WebCodecs AAC",
-    detail: label,
-  });
+  return { name: "Native WebCodecs AAC", detail: label };
 }
 
 function encodeNative(pcm, timestampSamples) {
-  if (!nativeEncoder) throw new Error("Native AAC encoder is not initialized.");
-  const frameCount = pcm.byteLength / Float32Array.BYTES_PER_ELEMENT / channels;
-  nativeBlockFrames ||= frameCount;
-  if (!frameCount || frameCount !== nativeBlockFrames) throw new Error("Unexpected native AAC input block size.");
+  if (pcm.length !== nativeS16Scratch.length) throw new Error("Unexpected native AAC input block size.");
   const audioData = new AudioData({
     format: "s16",
     sampleRate,
-    numberOfFrames: frameCount,
+    numberOfFrames: nativeBlockFrames,
     numberOfChannels: channels,
     // Platform AAC encoders can ignore gaps. Give them a contiguous clock and
     // map their output back to the capture block, not to the time of delivery.
-    timestamp: Math.round(nativeBlockCount * frameCount * 1000000 / sampleRate),
+    timestamp: Math.round(nativeBlockCount * nativeBlockFrames * 1000000 / sampleRate),
     data: float32ToS16View(pcm),
   });
   try {
@@ -265,15 +244,7 @@ function drainWasmPackets() {
 
     const packet = createMediaPacket(size, pts >>> 0);
     packet.set(module.HEAPU8.subarray(ptr, ptr + size), MEDIA_FRAME_HEADER_BYTES);
-    self.postMessage(
-      {
-        type: "packet",
-        packet: packet.buffer,
-        bytes: size,
-        timestamp: pts >>> 0,
-      },
-      [packet.buffer],
-    );
+    publisher.audio(packet, pts >>> 0);
   }
 }
 
@@ -293,19 +264,11 @@ async function initWasm() {
     throw new Error(`AAC config ${configHex} does not match RTSP SDP ${expectedAacConfigHex}.`);
   }
 
-  mode = "wasm";
-  self.postMessage({
-    type: "ready",
-    name: "WASM AAC",
-    detail: kbps(bitrate),
-    configHex,
-  });
+  return { name: "WASM AAC", detail: kbps(bitrate) };
 }
 
 function encodeWasm(pcm, timestampSamples) {
-  if (!ctx) throw new Error("WASM AAC encoder is not initialized.");
-
-  const bytes = new Uint8Array(pcm);
+  const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
   if (bytes.byteLength % inputBytesPerFrame !== 0) {
     throw new Error("PCM buffer does not contain whole AAC frames.");
   }
@@ -330,32 +293,31 @@ async function init(message) {
   channels = message.channels;
   bitrate = message.bitrate;
   expectedAacConfigHex = message.expectedAacConfigHex || expectedAacConfigHex;
-  if (message.native) await initNative();
-  else await initWasm();
-}
-
-function encode(pcm, timestampSamples) {
-  if (!Number.isSafeInteger(timestampSamples) || timestampSamples < 0) {
-    throw new Error("AAC timestamp is invalid.");
+  if (!message.url) {
+    await selectNativeAacConfig();
+    return self.postMessage({ type: "ready" });
   }
-  if (mode === "native") encodeNative(pcm, timestampSamples);
-  else if (mode === "wasm") encodeWasm(pcm, timestampSamples);
-  else throw new Error("AAC encoder is not initialized.");
+  const [info, { openPublisher }] = await Promise.all([
+    message.native ? initNative(message.framesPerChunk) : initWasm(),
+    import("./publisher.js"),
+  ]);
+  publisher = openPublisher(message, info, message.native ? encodeNative : encodeWasm, () => nativeEncoder?.encodeQueueSize ?? 0);
 }
 
 function postError(error) {
+  publisher?.close();
   self.postMessage({ type: "error", message: errorText(error) });
 }
 
 self.onmessage = ({ data }) => {
   if (data.type === "init") {
     void init(data).catch(postError);
-  } else if (data.type === "encode") {
-    try {
-      encode(data.pcm, data.timestampSamples);
-      self.postMessage({ type: "consumed", queue: nativeEncoder?.encodeQueueSize || 0 });
-    } catch (error) {
-      postError(error);
-    }
+  } else if (data.type === "capture") {
+    publisher.attachCapture(data.port);
+  } else if (data.type === "video") {
+    publisher.attachVideo(data.port);
+  } else if (data.type === "close") {
+    publisher?.close();
+    self.postMessage({ type: "closed" });
   }
 };
