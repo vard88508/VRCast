@@ -4,7 +4,7 @@ use std::{
     io::ErrorKind,
     pin::Pin,
     sync::{Arc, atomic::Ordering},
-    time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use tokio::{
@@ -20,14 +20,14 @@ use super::limits::{
     ConnectionGuard, ListenerIpGuard, TokenBucket, try_acquire_connection, try_acquire_listener_ip,
 };
 use super::media::{AudioMessage, H264AccessUnit, VideoMessage};
+use super::timing::{PlaybackClock, ReportTime, Track};
 use super::{
-    AAC_AUDIO_SPECIFIC_CONFIG, AAC_CHANNELS, AAC_FRAME_DURATION, AAC_SAMPLE_RATE,
-    AAC_SAMPLES_PER_FRAME, AAC_SILENCE_ACCESS_UNIT, AppState, Channel, H264_CLOCK_RATE,
-    MEDIA_CLOCK_RATE, RTCP_REPORT_INTERVAL, RTP_AUDIO_PAYLOAD_TYPE, RTP_AUDIO_SSRC,
-    RTP_MAX_PAYLOAD_BYTES, RTP_VIDEO_PAYLOAD_TYPE, RTP_VIDEO_SSRC, RTSP_DISCARD_BUFFER_BYTES,
-    RTSP_MAX_BODY_BYTES, RTSP_MAX_HEADER_BYTES, RTSP_MAX_HEADERS, RTSP_MAX_INTERLEAVED_BYTES,
-    RTSP_MAX_LINE_BYTES, StreamMode, cleanup_channel, limit_allows, peer_id, reserve_channel,
-    stream_id_for_log, valid_hash,
+    AAC_AUDIO_SPECIFIC_CONFIG, AAC_CHANNELS, AAC_SAMPLE_RATE, AAC_SAMPLES_PER_FRAME,
+    AAC_SILENCE_ACCESS_UNIT, AppState, Channel, H264_CLOCK_RATE, RTCP_REPORT_INTERVAL,
+    RTP_AUDIO_PAYLOAD_TYPE, RTP_MAX_PAYLOAD_BYTES, RTP_VIDEO_PAYLOAD_TYPE,
+    RTSP_DISCARD_BUFFER_BYTES, RTSP_MAX_BODY_BYTES, RTSP_MAX_HEADER_BYTES, RTSP_MAX_HEADERS,
+    RTSP_MAX_INTERLEAVED_BYTES, RTSP_MAX_LINE_BYTES, StreamMode, cleanup_channel, limit_allows,
+    peer_id, reserve_channel, stream_id_for_log, valid_hash,
 };
 
 // Take the socket while writing and return it only on success. Cancellation closes it.
@@ -37,20 +37,12 @@ const RTCP_SENDER_REPORT: u8 = 200;
 const RTCP_SOURCE_DESCRIPTION: u8 = 202;
 pub(crate) const RTSP_CONTROL_MESSAGES_PER_SECOND: usize = 16;
 pub(crate) const RTSP_CONTROL_BURST_SECS: usize = 2;
-const NTP_UNIX_EPOCH_OFFSET: u64 = 2_208_988_800;
 const MAX_AUDIO_BACKLOG_FRAMES: usize = 12;
 const MAX_VIDEO_BACKLOG_AGE: Duration = Duration::from_secs(1);
 const RTP_PACKET_BUFFER_BYTES: usize = 4 + 12 + RTP_MAX_PAYLOAD_BYTES;
 const RTP_TCP_WRITE_BATCH_BYTES: usize = 16 * 1024;
-const MEDIA_TIMELINE_REANCHOR_TICKS: i64 = MEDIA_CLOCK_RATE as i64 * 60 * 30;
 const RTSP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const RTSP_MAX_LEADING_NEWLINES: usize = 8;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RtspTrack {
-    Audio,
-    Video,
-}
 
 pub(crate) async fn rtsp_server(state: Arc<AppState>, listener: TcpListener) {
     info!(
@@ -255,8 +247,8 @@ async fn handle_rtsp_request(
             }
             let key = target.key;
             let track = match target.track {
-                Some(0) if session.video_advertised => RtspTrack::Video,
-                Some(id) if id == usize::from(session.video_advertised) => RtspTrack::Audio,
+                Some(0) if session.video_advertised => Track::Video,
+                Some(id) if id == usize::from(session.video_advertised) => Track::Audio,
                 _ => {
                     write_rtsp_response(writer, "404 Not Found", cseq, &[], None).await?;
                     return Ok(false);
@@ -321,26 +313,25 @@ async fn handle_rtsp_request(
                 track,
                 parse_interleaved_channel(transport),
             );
-            let (track_name, ssrc) = match track {
-                RtspTrack::Audio => {
-                    if !session.audio_setup {
-                        let guard = session.guard.as_ref().expect("SETUP reserves a listener");
-                        session.audio_rx = Some(guard.channel.audio_tx.subscribe());
-                    }
+            let (track_name, rtp) = match track {
+                Track::Audio => {
                     session.audio_setup = true;
                     session.audio_channel = rtp_channel;
-                    ("audio", RTP_AUDIO_SSRC)
+                    session.audio_rtp = RtpState::initial(track, session.video_rtp.ssrc);
+                    ("audio", session.audio_rtp)
                 }
-                RtspTrack::Video => {
+                Track::Video => {
                     session.video_setup = true;
                     session.video_channel = rtp_channel;
-                    ("video", RTP_VIDEO_SSRC)
+                    session.video_rtp = RtpState::initial(track, session.audio_rtp.ssrc);
+                    ("video", session.video_rtp)
                 }
             };
 
             let transport_header = format!(
-                "RTP/AVP/TCP;unicast;interleaved={rtp_channel}-{};ssrc={ssrc:08X}",
+                "RTP/AVP/TCP;unicast;interleaved={rtp_channel}-{};ssrc={:08X}",
                 rtp_channel.saturating_add(1),
+                rtp.ssrc,
             );
             write_rtsp_response(
                 writer,
@@ -399,30 +390,30 @@ async fn handle_rtsp_request(
                 return Ok(true);
             }
 
-            let start_media = session.media_rtp_task.is_none();
-            let audio = if start_media && session.audio_setup {
-                let Some(rx) = session.audio_rx.take() else {
-                    write_rtsp_response(writer, "454 Session Not Found", cseq, &[], None).await?;
-                    return Ok(false);
-                };
-                Some(RtspAudioTrackStart {
-                    rx,
-                    channel: session.audio_channel,
-                    rtp: session.audio_rtp,
-                })
-            } else {
-                None
-            };
-            let video = if start_media && session.video_setup {
-                // Start at the live edge; VideoRtpTrack waits for the next keyframe.
-                Some(RtspVideoTrackStart {
-                    rx: stream.video_tx.subscribe(),
-                    channel: session.video_channel,
-                    rtp: session.video_rtp,
-                })
-            } else {
-                None
-            };
+            // Repeated PLAY keeps the current stream running, not a new RTP origin.
+            if !session.media_rtp_task.is_none() {
+                write_rtsp_response(
+                    writer,
+                    "200 OK",
+                    cseq,
+                    &[("Session", session.id.as_deref().unwrap_or("1"))],
+                    None,
+                )
+                .await?;
+                return Ok(false);
+            }
+
+            // Subscribe both tracks at PLAY. SETUP may have been seconds ago.
+            let audio = session.audio_setup.then(|| RtspTrackStart {
+                rx: stream.audio_tx.subscribe(),
+                channel: session.audio_channel,
+                rtp: session.audio_rtp,
+            });
+            let video = session.video_setup.then(|| RtspTrackStart {
+                rx: stream.video_tx.subscribe(),
+                channel: session.video_channel,
+                rtp: session.video_rtp,
+            });
 
             let rtp_info = rtsp_rtp_info(&request.uri, session);
             write_rtsp_response(
@@ -438,21 +429,19 @@ async fn handle_rtsp_request(
             )
             .await?;
 
-            if start_media {
-                session
-                    .media_rtp_task
-                    .start(tokio::spawn(rtsp_media_rtp_task(RtspMediaTask {
-                        writer: writer.clone(),
-                        stream,
-                        key,
-                        peer: peer.to_owned(),
-                        audio,
-                        video,
-                        audio_only: session.audio_only,
-                        video_session: session.video_advertised,
-                        epoch: session.described_epoch,
-                    })));
-            }
+            session
+                .media_rtp_task
+                .start(tokio::spawn(rtsp_media_rtp_task(RtspMediaTask {
+                    writer: writer.clone(),
+                    stream,
+                    key,
+                    peer: peer.to_owned(),
+                    audio,
+                    video,
+                    audio_only: session.audio_only,
+                    video_session: session.video_advertised,
+                    epoch: session.described_epoch,
+                })));
         }
         "GET_PARAMETER" => {
             write_rtsp_response(
@@ -523,14 +512,8 @@ fn reserve_listener(
     })
 }
 
-struct RtspAudioTrackStart {
-    rx: broadcast::Receiver<AudioMessage>,
-    channel: u8,
-    rtp: RtpState,
-}
-
-struct RtspVideoTrackStart {
-    rx: broadcast::Receiver<VideoMessage>,
+struct RtspTrackStart<T> {
+    rx: broadcast::Receiver<T>,
     channel: u8,
     rtp: RtpState,
 }
@@ -540,8 +523,8 @@ struct RtspMediaTask {
     stream: Arc<Channel>,
     key: String,
     peer: String,
-    audio: Option<RtspAudioTrackStart>,
-    video: Option<RtspVideoTrackStart>,
+    audio: Option<RtspTrackStart<AudioMessage>>,
+    video: Option<RtspTrackStart<VideoMessage>>,
     audio_only: bool,
     video_session: bool,
     epoch: usize,
@@ -557,142 +540,124 @@ struct RtpTaskContext<'a> {
 
 struct AudioRtpTrack {
     rx: broadcast::Receiver<AudioMessage>,
-    rtp: RtpState,
-    clock: RtpClock,
-    next_send_at: TokioInstant,
+    output: RtpOutput,
+    next_sample: i64,
     silence_sleep: Pin<Box<Sleep>>,
-    rtcp: RtcpReporter,
-    rtcp_sleep: Pin<Box<Sleep>>,
-    packets: usize,
     silence_packets: usize,
     dropped: usize,
-    sender: RtpPacketWriter,
 }
 
 impl AudioRtpTrack {
-    fn new(start: RtspAudioTrackStart, play_started_at: TokioInstant) -> Self {
-        let next_send_at = TokioInstant::now();
+    fn new(start: RtspTrackStart<AudioMessage>, started_at: TokioInstant) -> Self {
         Self {
             rx: start.rx,
-            rtp: start.rtp,
-            clock: RtpClock::new(start.rtp.timestamp, AAC_SAMPLE_RATE, play_started_at),
-            next_send_at,
-            silence_sleep: Box::pin(sleep_until(next_send_at)),
-            rtcp: RtcpReporter::new(RTP_AUDIO_SSRC, AAC_SAMPLE_RATE),
-            rtcp_sleep: Box::pin(sleep_until(TokioInstant::now() + RTCP_REPORT_INTERVAL)),
-            packets: 0,
+            output: RtpOutput::new(Track::Audio, start.channel, start.rtp),
+            next_sample: 0,
+            silence_sleep: Box::pin(sleep_until(started_at)),
             silence_packets: 0,
             dropped: 0,
-            sender: RtpPacketWriter::new(start.channel, RTP_PACKET_BUFFER_BYTES),
         }
     }
 
-    fn resync(&mut self, stream: &Channel) {
+    fn resync(&mut self, stream: &Channel, timeline: &mut PlaybackClock) {
         self.rx = stream.audio_tx.subscribe();
-        self.next_send_at = TokioInstant::now();
-        // Preserve the next AAC timestamp when a new streamer replaces silence.
-        self.clock = RtpClock::new(self.rtp.timestamp, AAC_SAMPLE_RATE, self.next_send_at);
-        self.silence_sleep.as_mut().reset(self.next_send_at);
+        timeline.reset_source(self.next_sample);
+        self.next_sample = self.next_sample.max(timeline.now());
+        self.silence_sleep
+            .as_mut()
+            .reset(timeline.deadline(self.next_sample));
     }
 
-    fn drop_backlog(&mut self, stream: &Channel) -> usize {
-        let queued = self.rx.len();
-        if queued <= MAX_AUDIO_BACKLOG_FRAMES {
-            return 0;
-        }
-        self.rx = stream.audio_tx.subscribe();
-        self.next_send_at = TokioInstant::now();
-        self.silence_sleep.as_mut().reset(self.next_send_at);
-        self.dropped = self.dropped.saturating_add(queued);
-        queued
+    fn skip_queued(&mut self, context: &RtpTaskContext<'_>, skipped: usize) {
+        self.rx = context.stream.audio_tx.subscribe();
+        self.dropped = self.dropped.saturating_add(skipped);
+        debug!(
+            peer = %context.peer,
+            stream_id = %stream_id_for_log(context.key),
+            skipped,
+            "rtsp audio backlog dropped"
+        );
     }
 
     async fn handle_event(
         &mut self,
-        event: AudioRtpEvent,
+        mut event: AudioRtpEvent,
         context: &RtpTaskContext<'_>,
-        timeline: &mut RtpMediaTimeline,
+        timeline: &mut PlaybackClock,
     ) -> RtspResult<bool> {
-        if context.stream.generation.load(Ordering::Acquire) != context.generation {
+        let queued = self.rx.len();
+        if queued >= MAX_AUDIO_BACKLOG_FRAMES {
+            self.skip_queued(context, queued + 1);
             return Ok(true);
         }
-        match event {
-            AudioRtpEvent::Message(Ok(AudioMessage::Wake)) => {
-                self.next_send_at = TokioInstant::now();
-                self.silence_sleep.as_mut().reset(self.next_send_at);
+
+        // Batch only packets already waiting. Never delay a frame to fill a write.
+        for remaining in (0..=queued).rev() {
+            if context.stream.generation.load(Ordering::Acquire) != context.generation {
+                break;
             }
-            AudioRtpEvent::Message(Ok(AudioMessage::Frame {
-                access_unit,
-                media_timestamp,
-                published_at,
-            })) => {
-                if context.stream.mode().is_none() {
-                    return Ok(true);
+            let (access_unit, sample) = match event {
+                AudioRtpEvent::Message(Ok(AudioMessage::Wake)) => break,
+                AudioRtpEvent::Message(Ok(AudioMessage::Frame {
+                    access_unit,
+                    media_timestamp,
+                    published_at,
+                })) => {
+                    if context.stream.mode().is_none() {
+                        break;
+                    }
+                    let sample = timeline.map(
+                        Track::Audio,
+                        media_timestamp,
+                        published_at,
+                        self.next_sample,
+                    );
+                    (access_unit, sample)
                 }
-                self.rtp.timestamp = timeline.map(context.generation, media_timestamp, &self.clock);
-                let media_time = RtcpMediaTime::new(self.rtp.timestamp, published_at);
-                self.rtcp
-                    .start_if_needed(
-                        &mut self.sender,
-                        context.writer,
-                        media_time,
-                        &mut self.rtcp_sleep,
-                        &self.rtp,
-                        context.key,
-                    )
-                    .await?;
-                self.sender
-                    .send_aac(context.writer, &access_unit, &mut self.rtp)
-                    .await?;
-                self.rtcp.record(media_time);
-                self.packets += 1;
-            }
-            AudioRtpEvent::Message(Err(broadcast::error::RecvError::Lagged(skipped))) => {
-                self.rx = context.stream.audio_tx.subscribe();
-                self.dropped = self.dropped.saturating_add(skipped as usize);
-                debug!(
-                    peer = %context.peer,
-                    stream_id = %stream_id_for_log(context.key),
-                    skipped,
-                    "rtsp audio client lagged behind streamer"
-                );
-            }
-            AudioRtpEvent::Message(Err(broadcast::error::RecvError::Closed)) => return Ok(false),
-            AudioRtpEvent::Silence => {
-                let media_time =
-                    RtcpMediaTime::new(self.rtp.timestamp, self.next_send_at.into_std());
-                self.rtcp
-                    .start_if_needed(
-                        &mut self.sender,
-                        context.writer,
-                        media_time,
-                        &mut self.rtcp_sleep,
-                        &self.rtp,
-                        context.key,
-                    )
-                    .await?;
-                self.sender
-                    .send_aac(context.writer, AAC_SILENCE_ACCESS_UNIT, &mut self.rtp)
-                    .await?;
-                self.rtcp.record(media_time);
-                self.packets += 1;
-                self.silence_packets += 1;
-                self.next_send_at += AAC_FRAME_DURATION;
-                let now = TokioInstant::now();
-                if now.saturating_duration_since(self.next_send_at) > Duration::from_millis(250) {
-                    self.next_send_at = now + AAC_FRAME_DURATION;
+                AudioRtpEvent::Message(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                    self.skip_queued(context, skipped as usize);
+                    break;
                 }
-                self.silence_sleep.as_mut().reset(self.next_send_at);
+                AudioRtpEvent::Message(Err(broadcast::error::RecvError::Closed)) => {
+                    return Ok(false);
+                }
+                AudioRtpEvent::Silence => {
+                    if context.stream.mode().is_some() {
+                        break;
+                    }
+                    let now = timeline.now();
+                    // No catch-up bursts of silence after a stall.
+                    let sample = if now - self.next_sample >= AAC_SAMPLES_PER_FRAME as i64 {
+                        now
+                    } else {
+                        self.next_sample
+                    };
+                    self.silence_packets += 1;
+                    let next = sample + AAC_SAMPLES_PER_FRAME as i64;
+                    self.silence_sleep.as_mut().reset(timeline.deadline(next));
+                    (bytes::Bytes::from_static(AAC_SILENCE_ACCESS_UNIT), sample)
+                }
+            };
+            self.output.prepare(context, timeline, sample).await?;
+            self.output
+                .sender
+                .push_aac(&access_unit, &mut self.output.rtp)?;
+            self.output.packets += 1;
+            self.next_sample = sample + AAC_SAMPLES_PER_FRAME as i64;
+
+            if remaining == 0 || self.output.sender.packet.len() >= RTP_TCP_WRITE_BATCH_BYTES {
+                break;
             }
-            AudioRtpEvent::Report => {
-                self.rtcp
-                    .send_report(&mut self.sender, context.writer, &self.rtp, context.key)
-                    .await?;
-                self.rtcp_sleep
-                    .as_mut()
-                    .reset(TokioInstant::now() + RTCP_REPORT_INTERVAL);
+            match self.rx.try_recv() {
+                Ok(message) => event = AudioRtpEvent::Message(Ok(message)),
+                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    self.skip_queued(context, skipped as usize);
+                    break;
+                }
+                Err(_) => break,
             }
         }
+        self.output.sender.flush(context.writer).await?;
         Ok(true)
     }
 }
@@ -700,7 +665,6 @@ impl AudioRtpTrack {
 enum AudioRtpEvent {
     Message(Result<AudioMessage, broadcast::error::RecvError>),
     Silence,
-    Report,
 }
 
 async fn next_audio_event(
@@ -710,55 +674,44 @@ async fn next_audio_event(
     let Some(track) = track else {
         return pending().await;
     };
-    let report_started = track.rtcp.started();
+    if streamer_active {
+        return AudioRtpEvent::Message(track.rx.recv().await);
+    }
     tokio::select! {
         message = track.rx.recv() => AudioRtpEvent::Message(message),
-        _ = &mut track.silence_sleep, if !streamer_active => AudioRtpEvent::Silence,
-        _ = &mut track.rtcp_sleep, if report_started => AudioRtpEvent::Report,
+        _ = &mut track.silence_sleep => AudioRtpEvent::Silence,
     }
 }
 
 struct VideoRtpTrack {
     rx: broadcast::Receiver<VideoMessage>,
-    rtp: RtpState,
-    clock: RtpClock,
+    output: RtpOutput,
     seen_keyframe: bool,
-    rtcp: RtcpReporter,
-    rtcp_sleep: Pin<Box<Sleep>>,
-    packets: usize,
     dropped: usize,
-    sender: RtpPacketWriter,
 }
 
 impl VideoRtpTrack {
-    fn new(start: RtspVideoTrackStart, play_started_at: TokioInstant) -> Self {
+    fn new(start: RtspTrackStart<VideoMessage>) -> Self {
         Self {
             rx: start.rx,
-            rtp: start.rtp,
-            clock: RtpClock::new(start.rtp.timestamp, H264_CLOCK_RATE, play_started_at),
+            output: RtpOutput::new(Track::Video, start.channel, start.rtp),
             seen_keyframe: false,
-            rtcp: RtcpReporter::new(RTP_VIDEO_SSRC, H264_CLOCK_RATE),
-            rtcp_sleep: Box::pin(sleep_until(TokioInstant::now() + RTCP_REPORT_INTERVAL)),
-            packets: 0,
             dropped: 0,
-            sender: RtpPacketWriter::new(start.channel, RTP_PACKET_BUFFER_BYTES),
         }
     }
 
     async fn handle_event(
         &mut self,
-        event: VideoRtpEvent,
+        event: Result<VideoMessage, broadcast::error::RecvError>,
         context: &RtpTaskContext<'_>,
-        timeline: &mut RtpMediaTimeline,
+        timeline: &mut PlaybackClock,
     ) -> RtspResult<bool> {
         if context.stream.generation.load(Ordering::Acquire) != context.generation {
             return Ok(true);
         }
         match event {
-            VideoRtpEvent::Message(Ok(VideoMessage::Wake)) => {
-                self.seen_keyframe = false;
-            }
-            VideoRtpEvent::Message(Ok(VideoMessage::Frame(frame))) => {
+            Ok(VideoMessage::Wake) => self.seen_keyframe = false,
+            Ok(VideoMessage::Frame(frame)) => {
                 if context.stream.mode() != Some(StreamMode::Video) {
                     return Ok(true);
                 }
@@ -781,26 +734,16 @@ impl VideoRtpTrack {
                 if !self.seen_keyframe {
                     return Ok(true);
                 }
-                self.rtp.timestamp =
-                    timeline.map(context.generation, frame.media_timestamp, &self.clock);
-                let media_time = RtcpMediaTime::new(self.rtp.timestamp, frame.published_at);
-                self.rtcp
-                    .start_if_needed(
-                        &mut self.sender,
-                        context.writer,
-                        media_time,
-                        &mut self.rtcp_sleep,
-                        &self.rtp,
-                        context.key,
-                    )
+                let sample =
+                    timeline.map(Track::Video, frame.media_timestamp, frame.published_at, 0);
+                self.output.prepare(context, timeline, sample).await?;
+                self.output
+                    .sender
+                    .send_h264_access_unit(context.writer, &frame.access_unit, &mut self.output.rtp)
                     .await?;
-                self.sender
-                    .send_h264_access_unit(context.writer, &frame.access_unit, &mut self.rtp)
-                    .await?;
-                self.rtcp.record(media_time);
-                self.packets += 1;
+                self.output.packets += 1;
             }
-            VideoRtpEvent::Message(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 self.rx = context.stream.video_tx.subscribe();
                 self.seen_keyframe = false;
                 self.dropped = self.dropped.saturating_add(skipped as usize);
@@ -811,34 +754,19 @@ impl VideoRtpTrack {
                     "rtsp video client lagged behind streamer"
                 );
             }
-            VideoRtpEvent::Message(Err(broadcast::error::RecvError::Closed)) => return Ok(false),
-            VideoRtpEvent::Report => {
-                self.rtcp
-                    .send_report(&mut self.sender, context.writer, &self.rtp, context.key)
-                    .await?;
-                self.rtcp_sleep
-                    .as_mut()
-                    .reset(TokioInstant::now() + RTCP_REPORT_INTERVAL);
-            }
+            Err(broadcast::error::RecvError::Closed) => return Ok(false),
         }
         Ok(true)
     }
 }
 
-enum VideoRtpEvent {
-    Message(Result<VideoMessage, broadcast::error::RecvError>),
-    Report,
-}
-
-async fn next_video_event(track: Option<&mut VideoRtpTrack>) -> VideoRtpEvent {
+async fn next_video_event(
+    track: Option<&mut VideoRtpTrack>,
+) -> Result<VideoMessage, broadcast::error::RecvError> {
     let Some(track) = track else {
         return pending().await;
     };
-    let report_started = track.rtcp.started();
-    tokio::select! {
-        message = track.rx.recv() => VideoRtpEvent::Message(message),
-        _ = &mut track.rtcp_sleep, if report_started => VideoRtpEvent::Report,
-    }
+    track.rx.recv().await
 }
 
 async fn rtsp_media_rtp_task(task: RtspMediaTask) {
@@ -853,10 +781,11 @@ async fn rtsp_media_rtp_task(task: RtspMediaTask) {
         video_session,
         epoch,
     } = task;
-    let play_started_at = TokioInstant::now();
-    let mut timeline = RtpMediaTimeline::default();
-    let mut audio = audio.map(|track| AudioRtpTrack::new(track, play_started_at));
-    let mut video = video.map(|track| VideoRtpTrack::new(track, play_started_at));
+    let mut timeline = PlaybackClock::new();
+    let mut audio = audio.map(|track| AudioRtpTrack::new(track, timeline.started_at));
+    let mut video = video.map(VideoRtpTrack::new);
+    let report_timer = sleep_until(timeline.started_at + RTCP_REPORT_INTERVAL);
+    tokio::pin!(report_timer);
     let mut generation = epoch;
     let stream_id = stream_id_for_log(&key);
 
@@ -871,18 +800,12 @@ async fn rtsp_media_rtp_task(task: RtspMediaTask) {
         }
         if current_generation != generation {
             if let Some(track) = audio.as_mut() {
-                track.resync(&stream);
+                track.resync(&stream, &mut timeline);
             }
             generation = current_generation;
             debug!(%peer, %stream_id, epoch = current_generation, "rtsp audio listener joined new stream generation");
         }
 
-        if let Some(track) = audio.as_mut() {
-            let queued = track.drop_backlog(&stream);
-            if queued != 0 {
-                debug!(%peer, %stream_id, queued, "rtsp audio backlog dropped");
-            }
-        }
         if audio.is_none() && video.is_none() {
             break;
         }
@@ -908,6 +831,22 @@ async fn rtsp_media_rtp_task(task: RtspMediaTask) {
                 };
                 ("video", with_write_timeout(track.handle_event(event, &context, &mut timeline)).await)
             }
+            _ = &mut report_timer => {
+                report_timer.as_mut().reset(TokioInstant::now() + RTCP_REPORT_INTERVAL);
+                let Some(time) = timeline.periodic_report() else {
+                    continue;
+                };
+                let result = with_write_timeout(async {
+                    if let Some(track) = &mut audio && track.output.packets > 0 {
+                        track.output.send_report(&context, time).await?;
+                    }
+                    if let Some(track) = &mut video && track.output.packets > 0 {
+                        track.output.send_report(&context, time).await?;
+                    }
+                    Ok(true)
+                }).await;
+                ("rtcp", result)
+            }
         };
         match result {
             Ok(true) => {}
@@ -919,10 +858,10 @@ async fn rtsp_media_rtp_task(task: RtspMediaTask) {
         }
     }
 
-    let audio_packets = audio.as_ref().map_or(0, |track| track.packets);
+    let audio_packets = audio.as_ref().map_or(0, |track| track.output.packets);
     let silence_packets = audio.as_ref().map_or(0, |track| track.silence_packets);
     let audio_dropped = audio.as_ref().map_or(0, |track| track.dropped);
-    let video_packets = video.as_ref().map_or(0, |track| track.packets);
+    let video_packets = video.as_ref().map_or(0, |track| track.output.packets);
     let video_dropped = video.as_ref().map_or(0, |track| track.dropped);
     info!(
         %peer,
@@ -1158,92 +1097,53 @@ pub(crate) struct RtpPacketWriter {
     packet: Vec<u8>,
 }
 
-#[derive(Clone, Copy)]
-struct RtcpMediaTime {
-    rtp_timestamp: u32,
-    published_at: StdInstant,
+struct RtpOutput {
+    track: Track,
+    base_timestamp: u32,
+    rtp: RtpState,
+    sender: RtpPacketWriter,
+    packets: usize,
 }
 
-impl RtcpMediaTime {
-    fn new(rtp_timestamp: u32, published_at: StdInstant) -> Self {
+impl RtpOutput {
+    fn new(track: Track, channel: u8, rtp: RtpState) -> Self {
         Self {
-            rtp_timestamp,
-            published_at,
+            track,
+            base_timestamp: rtp.timestamp,
+            rtp,
+            sender: RtpPacketWriter::new(channel, RTP_PACKET_BUFFER_BYTES),
+            packets: 0,
         }
     }
 
-    fn timestamp_at(self, now: StdInstant, clock_rate: u32) -> u32 {
-        project_rtp_timestamp(
-            self.rtp_timestamp,
-            now.saturating_duration_since(self.published_at),
-            clock_rate,
-        )
-    }
-}
-
-pub(crate) fn project_rtp_timestamp(timestamp: u32, elapsed: Duration, clock_rate: u32) -> u32 {
-    let whole_ticks = elapsed.as_secs().wrapping_mul(clock_rate as u64);
-    let fractional_ticks = elapsed.subsec_nanos() as u64 * clock_rate as u64 / 1_000_000_000;
-    timestamp.wrapping_add(whole_ticks.wrapping_add(fractional_ticks) as u32)
-}
-
-struct RtcpReporter {
-    media_time: Option<RtcpMediaTime>,
-    ssrc: u32,
-    clock_rate: u32,
-}
-
-impl RtcpReporter {
-    fn new(ssrc: u32, clock_rate: u32) -> Self {
-        Self {
-            media_time: None,
-            ssrc,
-            clock_rate,
-        }
-    }
-
-    fn started(&self) -> bool {
-        self.media_time.is_some()
-    }
-
-    fn record(&mut self, media_time: RtcpMediaTime) {
-        self.media_time = Some(media_time);
-    }
-
-    async fn start_if_needed(
-        &self,
-        sender: &mut RtpPacketWriter,
-        writer: &SharedRtspWriter,
-        media_time: RtcpMediaTime,
-        timer: &mut Pin<Box<Sleep>>,
-        rtp: &RtpState,
-        cname: &str,
+    async fn prepare(
+        &mut self,
+        context: &RtpTaskContext<'_>,
+        timeline: &mut PlaybackClock,
+        sample: i64,
     ) -> RtspResult<()> {
-        if self.started() {
-            return Ok(());
+        self.rtp.timestamp = self.track.timestamp_at(self.base_timestamp, sample);
+        if self.packets == 0 {
+            self.send_report(context, timeline.initial_report()).await?;
         }
-        sender
-            .send_sender_report(writer, self.ssrc, media_time, self.clock_rate, rtp, cname)
-            .await?;
-        timer
-            .as_mut()
-            .reset(TokioInstant::now() + RTCP_REPORT_INTERVAL);
         Ok(())
     }
 
     async fn send_report(
-        &self,
-        sender: &mut RtpPacketWriter,
-        writer: &SharedRtspWriter,
-        rtp: &RtpState,
-        cname: &str,
+        &mut self,
+        context: &RtpTaskContext<'_>,
+        time: ReportTime,
     ) -> RtspResult<()> {
-        let Some(media_time) = self.media_time else {
-            return Ok(());
-        };
-        sender
-            .send_sender_report(writer, self.ssrc, media_time, self.clock_rate, rtp, cname)
-            .await
+        let stamp = self.track.timestamp_at(self.base_timestamp, time.sample);
+        build_rtcp_sender_report(
+            &mut self.sender.packet,
+            self.sender.channel + 1,
+            time.ntp,
+            stamp,
+            &self.rtp,
+            context.key,
+        );
+        self.sender.flush(context.writer).await
     }
 }
 
@@ -1255,26 +1155,13 @@ impl RtpPacketWriter {
         }
     }
 
-    async fn send_aac(
-        &mut self,
-        writer: &SharedRtspWriter,
-        access_unit: &[u8],
-        rtp: &mut RtpState,
-    ) -> RtspResult<()> {
+    fn push_aac(&mut self, access_unit: &[u8], rtp: &mut RtpState) -> RtspResult<()> {
         let packet_len = 12 + 2 + 2 + access_unit.len();
         if packet_len > u16::MAX as usize {
             return Err("rtp packet too large".into());
         }
 
-        self.packet.clear();
-        self.push_rtp_interleaved_header(
-            4 + access_unit.len(),
-            RTP_AUDIO_PAYLOAD_TYPE,
-            true,
-            rtp.sequence,
-            rtp.timestamp,
-            RTP_AUDIO_SSRC,
-        );
+        self.push_rtp_interleaved_header(4 + access_unit.len(), RTP_AUDIO_PAYLOAD_TYPE, true, rtp);
         self.packet.extend_from_slice(&16u16.to_be_bytes());
 
         let au_size = access_unit.len() as u16;
@@ -1282,11 +1169,7 @@ impl RtpPacketWriter {
         self.packet.push(((au_size & 0x1f) << 3) as u8);
         self.packet.extend_from_slice(access_unit);
 
-        let mut slot = writer.lock().await;
-        let mut socket = slot.take().ok_or("rtsp writer is closed")?;
-        socket.write_all(&self.packet).await?;
-        *slot = Some(socket);
-        rtp.advance_by(AAC_SAMPLES_PER_FRAME, 4 + access_unit.len());
+        rtp.record_packet(4 + access_unit.len());
         Ok(())
     }
 
@@ -1322,9 +1205,7 @@ impl RtpPacketWriter {
                 nal.len(),
                 RTP_VIDEO_PAYLOAD_TYPE,
                 marker_on_last_packet,
-                rtp.sequence,
-                rtp.timestamp,
-                RTP_VIDEO_SSRC,
+                rtp,
             );
             self.packet.extend_from_slice(nal);
             rtp.record_packet(nal.len());
@@ -1355,9 +1236,7 @@ impl RtpPacketWriter {
                 2 + end - offset,
                 RTP_VIDEO_PAYLOAD_TYPE,
                 marker_on_last_packet && last,
-                rtp.sequence,
-                rtp.timestamp,
-                RTP_VIDEO_SSRC,
+                rtp,
             );
             self.packet.push(fu_indicator);
             self.packet.push(fu_header);
@@ -1390,30 +1269,14 @@ impl RtpPacketWriter {
         Ok(())
     }
 
-    async fn send_sender_report(
-        &mut self,
-        writer: &SharedRtspWriter,
-        ssrc: u32,
-        media_time: RtcpMediaTime,
-        clock_rate: u32,
-        rtp: &RtpState,
-        cname: &str,
-    ) -> RtspResult<()> {
-        let now = StdInstant::now();
-        let ntp = ntp_timestamp(SystemTime::now());
-        let rtp_timestamp = media_time.timestamp_at(now, clock_rate);
-        build_rtcp_sender_report(
-            &mut self.packet,
-            self.channel.saturating_add(1),
-            ssrc,
-            ntp,
-            rtp_timestamp,
-            rtp,
-            cname,
-        );
+    async fn flush(&mut self, writer: &SharedRtspWriter) -> RtspResult<()> {
+        if self.packet.is_empty() {
+            return Ok(());
+        }
         let mut slot = writer.lock().await;
         let mut socket = slot.take().ok_or("rtsp writer is closed")?;
         socket.write_all(&self.packet).await?;
+        self.packet.clear();
         *slot = Some(socket);
         Ok(())
     }
@@ -1423,9 +1286,7 @@ impl RtpPacketWriter {
         payload_len: usize,
         payload_type: u8,
         marker: bool,
-        sequence: u16,
-        timestamp: u32,
-        ssrc: u32,
+        rtp: &RtpState,
     ) {
         let packet_len = 12 + payload_len;
         self.packet.push(b'$');
@@ -1435,23 +1296,15 @@ impl RtpPacketWriter {
         self.packet.push(0x80);
         self.packet
             .push((if marker { 0x80 } else { 0 }) | payload_type);
-        self.packet.extend_from_slice(&sequence.to_be_bytes());
-        self.packet.extend_from_slice(&timestamp.to_be_bytes());
-        self.packet.extend_from_slice(&ssrc.to_be_bytes());
+        self.packet.extend_from_slice(&rtp.sequence.to_be_bytes());
+        self.packet.extend_from_slice(&rtp.timestamp.to_be_bytes());
+        self.packet.extend_from_slice(&rtp.ssrc.to_be_bytes());
     }
-}
-
-fn ntp_timestamp(now: SystemTime) -> (u32, u32) {
-    let elapsed = now.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let seconds = elapsed.as_secs().wrapping_add(NTP_UNIX_EPOCH_OFFSET) as u32;
-    let fraction = ((elapsed.subsec_nanos() as u64) << 32) / 1_000_000_000;
-    (seconds, fraction as u32)
 }
 
 pub(crate) fn build_rtcp_sender_report(
     packet: &mut Vec<u8>,
     channel: u8,
-    ssrc: u32,
     ntp: (u32, u32),
     rtp_timestamp: u32,
     rtp: &RtpState,
@@ -1461,7 +1314,7 @@ pub(crate) fn build_rtcp_sender_report(
     packet.extend_from_slice(&[b'$', channel, 0, 0]);
 
     packet.extend_from_slice(&[0x80, RTCP_SENDER_REPORT, 0, 6]);
-    packet.extend_from_slice(&ssrc.to_be_bytes());
+    packet.extend_from_slice(&rtp.ssrc.to_be_bytes());
     packet.extend_from_slice(&ntp.0.to_be_bytes());
     packet.extend_from_slice(&ntp.1.to_be_bytes());
     packet.extend_from_slice(&rtp_timestamp.to_be_bytes());
@@ -1470,7 +1323,7 @@ pub(crate) fn build_rtcp_sender_report(
 
     let sdes_start = packet.len();
     packet.extend_from_slice(&[0x81, RTCP_SOURCE_DESCRIPTION, 0, 0]);
-    packet.extend_from_slice(&ssrc.to_be_bytes());
+    packet.extend_from_slice(&rtp.ssrc.to_be_bytes());
     let cname = &cname.as_bytes()[..cname.len().min(u8::MAX as usize)];
     packet.extend_from_slice(&[1, cname.len() as u8]);
     packet.extend_from_slice(cname);
@@ -1606,13 +1459,13 @@ fn parse_interleaved_channel(transport: &str) -> Option<u8> {
 
 pub(crate) fn select_rtsp_interleaved_channel(
     session: &RtspSession,
-    track: RtspTrack,
+    track: Track,
     requested: Option<u8>,
 ) -> u8 {
     let preferred = requested.unwrap_or(match track {
-        RtspTrack::Audio if session.video_advertised => 2,
-        RtspTrack::Audio => 0,
-        RtspTrack::Video => 0,
+        Track::Audio if session.video_advertised => 2,
+        Track::Audio => 0,
+        Track::Video => 0,
     });
     if rtsp_interleaved_channel_available(session, track, preferred) {
         return preferred;
@@ -1626,19 +1479,15 @@ pub(crate) fn select_rtsp_interleaved_channel(
     preferred
 }
 
-fn rtsp_interleaved_channel_available(
-    session: &RtspSession,
-    track: RtspTrack,
-    candidate: u8,
-) -> bool {
+fn rtsp_interleaved_channel_available(session: &RtspSession, track: Track, candidate: u8) -> bool {
     if candidate == u8::MAX {
         return false;
     }
     match track {
-        RtspTrack::Audio => {
+        Track::Audio => {
             !session.video_setup || !rtsp_channel_pairs_overlap(candidate, session.video_channel)
         }
-        RtspTrack::Video => {
+        Track::Video => {
             !session.audio_setup || !rtsp_channel_pairs_overlap(candidate, session.audio_channel)
         }
     }
@@ -1699,7 +1548,6 @@ pub(crate) struct RtspSession {
     pub(crate) cluster_view: Option<super::cluster::Lease>,
     pub(crate) id: Option<String>,
     pub(crate) key: Option<String>,
-    pub(crate) audio_rx: Option<broadcast::Receiver<AudioMessage>>,
     pub(crate) _listener_ip_guard: Option<ListenerIpGuard>,
     pub(crate) guard: Option<ListenerGuard>,
     pub(crate) media_rtp_task: MediaTaskGuard,
@@ -1757,6 +1605,7 @@ impl Drop for MediaTaskGuard {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RtpState {
+    pub(crate) ssrc: u32,
     pub(crate) sequence: u16,
     pub(crate) timestamp: u32,
     pub(crate) packet_count: u32,
@@ -1764,80 +1613,25 @@ pub(crate) struct RtpState {
 }
 
 impl RtpState {
-    pub(crate) fn advance_by(&mut self, timestamp_delta: u32, payload_bytes: usize) {
-        self.timestamp = self.timestamp.wrapping_add(timestamp_delta);
-        self.record_packet(payload_bytes);
+    fn initial(track: Track, other_ssrc: u32) -> Self {
+        let mut ssrc = rand::random();
+        while ssrc == 0 || ssrc == other_ssrc {
+            ssrc = rand::random();
+        }
+        // Leave room before PLAY for the other encoder's earlier samples
+        // without wrapping through zero in the first few packets.
+        Self {
+            ssrc,
+            sequence: rand::random(),
+            timestamp: rand::random_range(track.rate()..=i32::MAX as u32),
+            ..Self::default()
+        }
     }
 
     fn record_packet(&mut self, payload_bytes: usize) {
         self.sequence = self.sequence.wrapping_add(1);
         self.packet_count = self.packet_count.wrapping_add(1);
         self.octet_count = self.octet_count.wrapping_add(payload_bytes as u32);
-    }
-}
-
-pub(crate) struct RtpClock {
-    started_at: TokioInstant,
-    base_timestamp: u32,
-    clock_rate: u32,
-}
-
-#[derive(Default)]
-pub(crate) struct RtpMediaTimeline {
-    epoch: usize,
-    anchor: Option<RtpMediaAnchor>,
-}
-
-#[derive(Clone, Copy)]
-struct RtpMediaAnchor {
-    source_timestamp: u64,
-    play_timestamp: i64,
-}
-
-impl RtpMediaTimeline {
-    pub(crate) fn map(&mut self, epoch: usize, source_timestamp: u64, clock: &RtpClock) -> u32 {
-        if self.epoch != epoch {
-            self.epoch = epoch;
-            self.anchor = None;
-        }
-
-        let anchor = *self.anchor.get_or_insert_with(|| RtpMediaAnchor {
-            source_timestamp,
-            play_timestamp: clock.media_timestamp(),
-        });
-        let media_delta = if source_timestamp >= anchor.source_timestamp {
-            (source_timestamp - anchor.source_timestamp).min(i64::MAX as u64) as i64
-        } else {
-            -((anchor.source_timestamp - source_timestamp).min(i64::MAX as u64) as i64)
-        };
-        let play_timestamp = anchor.play_timestamp.saturating_add(media_delta);
-        if media_delta >= MEDIA_TIMELINE_REANCHOR_TICKS {
-            self.anchor = Some(RtpMediaAnchor {
-                source_timestamp,
-                play_timestamp,
-            });
-        }
-        clock.timestamp_at(play_timestamp)
-    }
-}
-
-impl RtpClock {
-    pub(crate) fn new(base_timestamp: u32, clock_rate: u32, started_at: TokioInstant) -> Self {
-        Self {
-            started_at,
-            base_timestamp,
-            clock_rate,
-        }
-    }
-
-    fn media_timestamp(&self) -> i64 {
-        (self.started_at.elapsed().as_nanos() * MEDIA_CLOCK_RATE as u128 / 1_000_000_000) as i64
-    }
-
-    fn timestamp_at(&self, media_timestamp: i64) -> u32 {
-        let media_ticks =
-            media_timestamp.saturating_mul(self.clock_rate as i64) / MEDIA_CLOCK_RATE as i64;
-        self.base_timestamp.wrapping_add(media_ticks as u32)
     }
 }
 

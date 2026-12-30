@@ -6,16 +6,15 @@ use super::limits::{
     TokenBucket, try_acquire_connection, try_acquire_listener_ip, try_acquire_streamer_ip,
 };
 use super::media::{
-    H264AccessUnit, StreamerMediaFrame, parse_streamer_media_frame, validate_aac_access_unit,
+    H264AccessUnit, StreamerMediaFrame, VideoFrame, parse_streamer_media_frame,
+    validate_aac_access_unit,
 };
 use super::rtsp::{
-    RtpClock, RtpMediaTimeline, RtpPacketWriter, RtpState, RtspInput, RtspSession, RtspTrack,
-    build_rtcp_sender_report, parse_rtsp_target, project_rtp_timestamp, read_rtsp_input,
-    rtsp_rtp_info, select_rtsp_interleaved_channel, with_write_timeout,
+    RtpPacketWriter, RtpState, RtspInput, RtspSession, build_rtcp_sender_report, parse_rtsp_target,
+    read_rtsp_input, rtsp_rtp_info, select_rtsp_interleaved_channel, with_write_timeout,
 };
-use super::websocket::{
-    MediaTimestampNormalizer, is_websocket_disconnect_noise, parse_stream_start,
-};
+use super::timing::{IngestClock, PlaybackClock, Track};
+use super::websocket::{is_websocket_disconnect_noise, parse_stream_start};
 use super::*;
 use bytes::Bytes;
 use std::time::Instant;
@@ -747,13 +746,17 @@ async fn expect_rtsp(
             headers.starts_with(&format!("RTSP/1.0 {status} ")),
             "{method} {uri}: {headers}"
         );
-        String::from_utf8(body).unwrap()
+        if body.is_empty() {
+            headers
+        } else {
+            String::from_utf8(body).unwrap()
+        }
     })
     .await
     .unwrap()
 }
 
-async fn expect_setup(socket: &mut TestSocket, uri: &str, track: u8, status: u16) {
+async fn expect_setup(socket: &mut TestSocket, uri: &str, track: u8, status: u16) -> String {
     let channel = 2 * track;
     let transport = format!(
         "Transport: RTP/AVP/TCP;unicast;interleaved={channel}-{}\r\n",
@@ -766,7 +769,7 @@ async fn expect_setup(socket: &mut TestSocket, uri: &str, track: u8, status: u16
         &transport,
         status,
     )
-    .await;
+    .await
 }
 
 async fn test_rtsp_server(state: Arc<AppState>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
@@ -895,7 +898,10 @@ async fn audio_view_remains_audio_and_stays_connected_across_video_sessions() {
                                 / AAC_SAMPLE_RATE as u64,
                             published_at: Instant::now(),
                         });
-                        tokio::time::sleep(AAC_FRAME_DURATION).await;
+                        tokio::time::sleep(Duration::from_secs_f64(
+                            AAC_SAMPLES_PER_FRAME as f64 / AAC_SAMPLE_RATE as f64,
+                        ))
+                        .await;
                     }
                 }
             }
@@ -1019,10 +1025,11 @@ async fn video_description_waits_for_real_configuration_and_playback_ends_on_dis
     assert_eq!(channel.audio_tx.receiver_count(), 0);
     assert_eq!(channel.video_tx.receiver_count(), 0);
     expect_setup(&mut socket, &uri, 1, 200).await;
-    assert_eq!(channel.audio_tx.receiver_count(), 1);
+    assert_eq!(channel.audio_tx.receiver_count(), 0);
     assert_eq!(state.listeners.video.load(Ordering::Acquire), 1);
     assert_eq!(state.listeners.audio.load(Ordering::Acquire), 0);
     expect_rtsp(&mut socket, "PLAY", &uri, "", 200).await;
+    assert_eq!(channel.audio_tx.receiver_count(), 1);
     assert_eq!(channel.video_tx.receiver_count(), 1);
     channel.mode.store(0, Ordering::Release);
     advance_stream_generation(&channel);
@@ -1034,6 +1041,123 @@ async fn video_description_waits_for_real_configuration_and_playback_ends_on_dis
         .unwrap();
     assert_eq!(state.active_listeners.load(Ordering::Acquire), 0);
     assert_eq!(state.listeners.video.load(Ordering::Acquire), 0);
+    server.abort();
+}
+
+fn rtp_sequence(packet: &[u8]) -> u16 {
+    u16::from_be_bytes(packet[2..4].try_into().unwrap())
+}
+
+fn rtp_timestamp(packet: &[u8]) -> u32 {
+    u32::from_be_bytes(packet[4..8].try_into().unwrap())
+}
+
+fn assert_coincident_start(play: &str, audio: &[u8], video: &[u8]) {
+    let start = |id, packet: &[u8]| {
+        let prefix = format!("trackID={id};seq={};rtptime=", rtp_sequence(packet));
+        let (_, value) = play.split_once(&prefix).unwrap();
+        let base: u32 = value.split([',', '\r']).next().unwrap().parse().unwrap();
+        rtp_timestamp(packet).wrapping_sub(base).cast_signed() as i64
+    };
+    let a = start(1, audio) * H264_CLOCK_RATE as i64;
+    let v = start(0, video) * AAC_SAMPLE_RATE as i64;
+    assert!((a - v).abs() < H264_CLOCK_RATE as i64);
+}
+
+#[tokio::test]
+async fn rtsp_reports_preserve_source_sync_despite_different_arrival_times() {
+    let state = test_state(test_config());
+    let key = "0123456789abcdef0123456789abcdef";
+    let (channel, ()) = reserve_channel(&state, key, |channel| {
+        channel
+            .mode
+            .store(StreamMode::Video as u8, Ordering::Release);
+        channel.set_video_fmtp(Some(Arc::from(TEST_VIDEO_FMTP)));
+    });
+    let (address, server) = test_rtsp_server(state).await;
+    let uri = format!("rtsp://{address}/{key}");
+    let mut socket = BufReader::new(tokio::net::TcpStream::connect(address).await.unwrap());
+    expect_rtsp(&mut socket, "DESCRIBE", &uri, "", 200).await;
+    let audio_setup = expect_setup(&mut socket, &uri, 1, 200).await;
+    let audio_frame = |media_timestamp, published_at| AudioMessage::Frame {
+        access_unit: Bytes::from_static(AAC_SILENCE_ACCESS_UNIT),
+        media_timestamp,
+        published_at,
+    };
+    // Audio published while the receiver is still setting up must not be replayed.
+    let pts = 30 * 3600 * MEDIA_CLOCK_RATE as u64;
+    let earlier = Instant::now() - Duration::from_millis(150);
+    let _ = channel.audio_tx.send(audio_frame(pts - 1024, earlier));
+    let video_setup = expect_setup(&mut socket, &uri, 0, 200).await;
+    let play = expect_rtsp(&mut socket, "PLAY", &uri, "", 200).await;
+
+    // A late join can be hours into the source. Arrival time is not presentation time.
+    assert!(channel.audio_tx.send(audio_frame(pts, earlier)).is_ok());
+    let (ch, audio_sr) = read_interleaved(&mut socket).await;
+    assert_eq!(ch, 3);
+    let (ch, audio) = read_interleaved(&mut socket).await;
+    assert_eq!(ch, 2);
+
+    for (keyframe, nal) in [(false, 0x41), (true, 0x65)] {
+        let frame = VideoFrame {
+            access_unit: test_video_unit(&[0, 0, 1, nal, 0x88], keyframe).unwrap(),
+            keyframe,
+            media_timestamp: pts,
+            published_at: Instant::now(),
+        };
+        assert!(channel.video_tx.send(VideoMessage::Frame(frame)).is_ok());
+    }
+    let (ch, video_sr) = read_interleaved(&mut socket).await;
+    assert_eq!(ch, 1);
+    let (ch, video) = read_interleaved(&mut socket).await;
+    assert_eq!(ch, 0);
+    assert_eq!(video[12] & 0x1f, 5);
+
+    assert_coincident_start(&play, &audio, &video);
+    assert_ne!(audio[8..12], video[8..12]);
+    for (setup, packet) in [(audio_setup, &audio), (video_setup, &video)] {
+        let ssrc = u32::from_be_bytes(packet[8..12].try_into().unwrap());
+        assert!(setup.contains(&format!("ssrc={ssrc:08X}")));
+    }
+
+    // Reconstruct both sample times from the wire, as an RTCP-aware receiver would.
+    let presentation = |sr: &[u8], packet: &[u8], rate: u32| {
+        assert_eq!(sr[1], 200);
+        assert_eq!(sr[4..8], packet[8..12]);
+        let ntp = u64::from_be_bytes(sr[8..16].try_into().unwrap());
+        let rtp = u32::from_be_bytes(sr[16..20].try_into().unwrap());
+        let delta = rtp_timestamp(packet).wrapping_sub(rtp).cast_signed() as i64;
+        ntp.wrapping_add_signed((delta << 32) / rate as i64)
+    };
+    let audio_time = presentation(&audio_sr, &audio, AAC_SAMPLE_RATE);
+    let video_time = presentation(&video_sr, &video, H264_CLOCK_RATE);
+    let skew = audio_time
+        .wrapping_sub(video_time)
+        .cast_signed()
+        .unsigned_abs();
+    assert!(
+        skew <= (2 << 32) / AAC_SAMPLE_RATE as u64,
+        "skew: {skew} NTP ticks"
+    );
+    let keepalive = expect_rtsp(&mut socket, "PLAY", &uri, "", 200).await;
+    assert!(!keepalive.contains("RTP-Info"));
+    // Queue a burst including a source gap. TCP batching must preserve every RTP header.
+    for index in [1, 2, 6] {
+        let frame = audio_frame(pts + index * AAC_SAMPLES_PER_FRAME as u64, Instant::now());
+        assert!(channel.audio_tx.send(frame).is_ok());
+    }
+    let mut previous = audio;
+    for gap in [1, 1, 4] {
+        let (ch, next) = read_interleaved(&mut socket).await;
+        assert_eq!(ch, 2);
+        assert_eq!(rtp_sequence(&next), rtp_sequence(&previous).wrapping_add(1));
+        assert_eq!(&next[16..], AAC_SILENCE_ACCESS_UNIT);
+        assert_eq!(
+            rtp_timestamp(&next).wrapping_sub(rtp_timestamp(&previous)),
+            gap * AAC_SAMPLES_PER_FRAME
+        );
+        previous = next;
+    }
     server.abort();
 }
 
@@ -1845,44 +1969,359 @@ fn streamer_rejects_video_frame_without_timestamp_header() {
     ));
 }
 
-#[test]
-fn shared_media_timeline_preserves_audio_video_offsets() {
-    let started_at = TokioInstant::now();
-    let audio_clock = RtpClock::new(0, AAC_SAMPLE_RATE, started_at);
-    let video_clock = RtpClock::new(0, H264_CLOCK_RATE, started_at);
-    let mut timeline = RtpMediaTimeline::default();
-
-    let audio_start = timeline.map(1, 10_000, &audio_clock);
-    let video_start = timeline.map(1, 10_000, &video_clock);
-    let audio_later = timeline.map(1, 11_024, &audio_clock);
-    let video_later = timeline.map(1, 11_024, &video_clock);
-
-    assert_eq!(audio_later.wrapping_sub(audio_start), 1_024);
-    assert_eq!(video_later.wrapping_sub(video_start), 1_920);
-
-    let long_source = 10_000 + MEDIA_CLOCK_RATE as u64 * 31 * 60;
-    let long_audio = timeline.map(1, long_source, &audio_clock);
-    let long_video = timeline.map(1, long_source, &video_clock);
-    let next_audio = timeline.map(1, long_source + 1_024, &audio_clock);
-    let next_video = timeline.map(1, long_source + 1_024, &video_clock);
-    assert_eq!(next_audio.wrapping_sub(long_audio), 1_024);
-    assert_eq!(next_video.wrapping_sub(long_video), 1_920);
-
-    let reset = timeline.map(2, 50, &audio_clock);
-    let reset_later = timeline.map(2, 1_074, &audio_clock);
-    assert_eq!(reset_later.wrapping_sub(reset), 1_024);
+#[tokio::test(start_paused = true)]
+async fn shared_media_timeline_preserves_offsets_through_rtp_wraps() {
+    let mut timeline = PlaybackClock::new();
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let source = 3 * (1_u64 << 32);
+    assert_eq!(
+        timeline.map(Track::Video, source, TokioInstant::now().into_std(), 0),
+        480
+    );
+    // The second track can arrive later but have an earlier sampling time.
+    tokio::time::advance(Duration::from_millis(250)).await;
+    assert_eq!(
+        timeline.map(
+            Track::Audio,
+            source - 1024,
+            TokioInstant::now().into_std(),
+            0
+        ),
+        -544
+    );
+    for hours in [0, 14, 25, 72, 720] {
+        let seconds = hours * 3600;
+        let start = source + seconds * MEDIA_CLOCK_RATE as u64;
+        let sample = timeline.map(Track::Audio, start, TokioInstant::now().into_std(), 0);
+        let next = timeline.map(
+            Track::Audio,
+            start + 1024,
+            TokioInstant::now().into_std(),
+            0,
+        );
+        for (track, rate, step) in [
+            (Track::Audio, AAC_SAMPLE_RATE, 1024),
+            (Track::Video, H264_CLOCK_RATE, 1920),
+        ] {
+            let base = u32::MAX - 100;
+            let timestamp = track.timestamp_at(base, sample);
+            assert_eq!(
+                timestamp,
+                base.wrapping_add((seconds * rate as u64 + rate as u64 / 100) as u32)
+            );
+            assert_eq!(track.timestamp_at(base, next).wrapping_sub(timestamp), step);
+        }
+    }
 }
 
 #[test]
-fn media_timestamps_normalize_native_clock_rates_and_wrap() {
-    let mut audio = MediaTimestampNormalizer::new(AAC_SAMPLE_RATE);
-    let mut video = MediaTimestampNormalizer::new(H264_CLOCK_RATE);
-    assert_eq!(audio.normalize(48_000), 48_000);
-    assert_eq!(video.normalize(90_000), 48_000);
+fn ingest_clock_unwraps_both_rates_together_in_either_arrival_order() {
+    let start_time = Instant::now();
+    for (first, second) in [(Track::Audio, Track::Video), (Track::Video, Track::Audio)] {
+        for start in [0_u64, 47_720, 48_000, 89_477, 864_000] {
+            let mut clock = IngestClock::default();
+            let origin = clock.normalize(first, (start * first.rate() as u64) as u32, start_time);
+            for secs in (0..=72 * 3600).step_by(60) {
+                let now = start_time + Duration::from_secs(secs);
+                let expected = origin + secs * MEDIA_CLOCK_RATE as u64;
+                let at = |track: Track| ((start + secs) * track.rate() as u64) as u32;
+                if secs != 0 {
+                    assert_eq!(clock.normalize(first, at(first), now), expected);
+                }
+                // A delayed encoder can straddle a wrap, even by more than a second.
+                let early = at(second).wrapping_sub(second.rate() * 3 / 2);
+                assert_eq!(
+                    clock.normalize(second, early, now),
+                    expected - MEDIA_CLOCK_RATE as u64 * 3 / 2
+                );
+                assert_eq!(clock.normalize(second, at(second), now), expected);
+                assert_eq!(
+                    clock.normalize(Track::Video, at(Track::Video).wrapping_add(3000), now),
+                    expected + 1600
+                );
+            }
+        }
+    }
+}
 
-    let before_wrap = video.normalize(u32::MAX - 89_999);
-    let after_wrap = video.normalize(0);
-    assert_eq!(after_wrap - before_wrap, 48_000);
+#[test]
+fn upload_backlog_then_skipped_frames_preserves_source_time() {
+    let start = Instant::now();
+    for (first, second) in [(Track::Audio, Track::Video), (Track::Video, Track::Audio)] {
+        let mut clock = IngestClock::default();
+        let pts = |track: Track, ms: u64| ((89_475_000 + ms) * track.rate() as u64 / 1000) as u32;
+        let origin = clock
+            .for_delivery(first, pts(first, 0), start, first == Track::Video)
+            .unwrap();
+        assert_eq!(
+            clock.for_delivery(second, pts(second, 0), start, second == Track::Video),
+            Some(origin)
+        );
+        // Three seconds of queued data drain at 5x, then the browser skips to live.
+        for ms in (20..=3000).step_by(20).chain([6000, 6020, 6040]) {
+            let arrival =
+                start + Duration::from_millis(if ms <= 3000 { 5700 + ms / 5 } else { ms + 300 });
+            for track in [first, second] {
+                let idr = track == Track::Video && ms % 1000 == 0;
+                assert_eq!(
+                    clock.for_delivery(track, pts(track, ms), arrival, idr),
+                    // The first packets are ambiguous. Once the burst gains
+                    // a full 250 ms on wall time, skip until the live IDR.
+                    (!(340..6000).contains(&ms)).then_some(origin + ms * 48)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_upload_stalls_skip_to_live_audio_and_require_an_idr_for_video() {
+    let start = Instant::now();
+    let mut clock = IngestClock::default();
+    let origin = clock.for_delivery(Track::Video, 0, start, true).unwrap();
+    assert_eq!(
+        clock.for_delivery(Track::Audio, 0, start, false),
+        Some(origin)
+    );
+    for cycle in 0..100 {
+        let t = cycle * 4;
+        let now = start + Duration::from_secs(t + 3);
+        let video = |s: u64| s as u32 * H264_CLOCK_RATE;
+        let audio = |s: u64| s as u32 * AAC_SAMPLE_RATE;
+        // The pause alone is not evidence of queued data.
+        assert_eq!(
+            clock.for_delivery(Track::Audio, audio(t) + 1024, now, false),
+            Some(origin + audio(t) as u64 + 1024)
+        );
+        assert_eq!(
+            clock.for_delivery(Track::Video, video(t + 1), now, true),
+            None
+        );
+        assert_eq!(
+            clock.for_delivery(Track::Audio, audio(t + 1), now, false),
+            None
+        );
+        assert_eq!(
+            clock.for_delivery(Track::Video, video(t + 3), now, false),
+            None
+        );
+        assert_eq!(
+            clock.for_delivery(Track::Audio, audio(t + 3), now, false),
+            Some(origin + audio(t + 3) as u64)
+        );
+        assert_eq!(
+            clock.for_delivery(
+                Track::Video,
+                video(t + 4),
+                now + Duration::from_secs(1),
+                true
+            ),
+            Some(origin + audio(t + 4) as u64)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_upload_preserves_continuous_audio_and_skips_only_the_catch_up_burst() {
+    let mut ingest = IngestClock::default();
+    let mut playback = PlaybackClock::new();
+    let start = playback.started_at.into_std();
+    let origin = ingest.for_delivery(Track::Audio, 0, start, false).unwrap();
+    playback.map(Track::Audio, origin, start, 0);
+    for i in 1..=450 {
+        // The link only carries 75% of the stream, but packets are still flowing.
+        let pts = i * AAC_SAMPLES_PER_FRAME;
+        let elapsed = Duration::from_micros(pts as u64 * 1_000_000 / 36_000);
+        tokio::time::advance(elapsed - playback.started_at.elapsed()).await;
+        let sample = ingest.for_delivery(Track::Audio, pts, start + elapsed, false);
+        assert_eq!(sample, Some(origin + pts as u64));
+        playback.map(Track::Audio, sample.unwrap(), start + elapsed, 0);
+        if i % 175 == 0 {
+            let report = playback.periodic_report().unwrap();
+            assert_eq!(
+                report.sample,
+                i as i64 * AAC_SAMPLES_PER_FRAME as i64 * 4 / 3
+            );
+        }
+    }
+    // At 12.8 s the upload suddenly drains three seconds of old packets.
+    let now = TokioInstant::now().into_std();
+    assert_eq!(
+        ingest.for_delivery(Track::Audio, 10 * AAC_SAMPLE_RATE, now, false),
+        None
+    );
+    let live = 13 * AAC_SAMPLE_RATE;
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let arrival = TokioInstant::now().into_std();
+    assert_eq!(
+        ingest.for_delivery(Track::Audio, live, arrival, false),
+        Some(origin + live as u64)
+    );
+    playback.map(Track::Audio, origin + live as u64, arrival, 0);
+    assert_eq!(playback.periodic_report().unwrap().sample, live as i64);
+}
+
+#[test]
+fn paused_capture_clock_keeps_the_first_idr_and_all_audio() {
+    let mut clock = IngestClock::default();
+    let start = Instant::now();
+    let origin = clock.for_delivery(Track::Audio, 0, start, false).unwrap();
+    let mut now = start;
+    for i in 1..=200 {
+        let pts = i * AAC_SAMPLES_PER_FRAME;
+        let pause = if i < 10 { 0 } else { 3 };
+        // Alternating delay causes short bursts on an ordered TCP connection.
+        let jitter = if i % 24 < 12 { 180 } else { 0 };
+        now = now.max(
+            start
+                + Duration::from_secs(pause)
+                + Duration::from_millis(jitter)
+                + Duration::from_micros(pts as u64 * 1_000_000 / AAC_SAMPLE_RATE as u64),
+        );
+        if i == 10 {
+            let video = pts * H264_CLOCK_RATE / AAC_SAMPLE_RATE;
+            assert_eq!(
+                clock.for_delivery(Track::Video, video, now, true),
+                Some(origin + pts as u64)
+            );
+        }
+        assert_eq!(
+            clock.for_delivery(Track::Audio, pts, now, false),
+            Some(origin + pts as u64)
+        );
+    }
+}
+
+#[test]
+fn repeated_initial_video_timestamp_does_not_shift_the_stream() {
+    let mut clock = IngestClock::default();
+    let now = Instant::now();
+    let start = clock.normalize(Track::Video, 0, now);
+    let later = now + Duration::from_millis(500);
+    assert_eq!(clock.normalize(Track::Audio, 0, later), start);
+    assert_eq!(clock.normalize(Track::Video, 0, later), start + 1);
+    assert_eq!(clock.normalize(Track::Video, 3000, later), start + 1600);
+    assert_eq!(clock.normalize(Track::Audio, 3200, later), start + 3200);
+    assert_eq!(clock.normalize(Track::Video, 6000, later), start + 3200);
+}
+
+#[test]
+fn ingest_clock_discontinuities_do_not_retime_the_other_track() {
+    let now = Instant::now();
+    for bad in [0, 48000, 4_800_000] {
+        let mut clock = IngestClock::default();
+        let start = clock.normalize(Track::Audio, 48000, now);
+        assert_eq!(clock.normalize(Track::Video, 90000, now), start);
+        assert_eq!(clock.normalize(Track::Audio, bad, now), start + 1024);
+        assert_eq!(clock.normalize(Track::Video, 93000, now), start + 1600);
+        assert_eq!(clock.normalize(Track::Audio, bad + 1024, now), start + 2048);
+    }
+
+    let mut clock = IngestClock::default();
+    let start = clock.normalize(Track::Video, 90000, now);
+    let later = now + Duration::from_secs(5);
+    assert_eq!(clock.normalize(Track::Video, 540000, later), start + 240000);
+    assert_eq!(clock.normalize(Track::Audio, 288000, later), start + 240000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn initial_packet_jitter_does_not_change_the_reported_clock_rate() {
+    let mut clock = PlaybackClock::new();
+    tokio::time::advance(Duration::from_millis(17)).await;
+    clock.map(Track::Audio, 0, TokioInstant::now().into_std(), 0);
+    for step in 1..=120 {
+        let ms = step * 500;
+        tokio::time::sleep_until(clock.started_at + Duration::from_millis(ms)).await;
+        let pts = ms * MEDIA_CLOCK_RATE as u64 / 1000;
+        clock.map(Track::Audio, pts, TokioInstant::now().into_std(), 0);
+        if step % 10 == 0 {
+            assert_eq!(clock.periodic_report().unwrap().sample, pts as i64);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn periodic_reports_follow_slow_and_fast_capture_clocks_without_retiming_packets() {
+    let rate = MEDIA_CLOCK_RATE as i64;
+    for ppm in [-100, 100] {
+        let mut clock = PlaybackClock::new();
+        clock.map(Track::Audio, 0, clock.started_at.into_std(), 0);
+        let mut previous = clock.initial_report();
+        let ntp = |(seconds, fraction): (u32, u32)| (seconds as u64) << 32 | fraction as u64;
+        for seconds in (5..=24 * 3600).step_by(5) {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            let now = TokioInstant::now().into_std();
+            let source = seconds * rate * (1_000_000 + ppm) / 1_000_000;
+            let sample = clock.map(Track::Audio, source as u64, now, 0);
+            assert_eq!(sample, source);
+            let report = clock.periodic_report().unwrap();
+            assert_eq!(ntp(report.ntp).wrapping_sub(ntp(previous.ntp)), 5 << 32);
+            assert!(report.sample > previous.sample);
+            assert!((report.sample - source).abs() < rate / 200);
+            previous = report;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn clock_distinguishes_suspension_from_network_backlog_and_keeps_video_alive() {
+    let rate = MEDIA_CLOCK_RATE as i64;
+    for queued in [false, true] {
+        let mut clock = PlaybackClock::new();
+        for track in [Track::Audio, Track::Video] {
+            clock.map(track, 0, clock.started_at.into_std(), 0);
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(clock.periodic_report().is_none());
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let now = TokioInstant::now().into_std();
+        for track in [Track::Audio, Track::Video] {
+            clock.map(track, (3 * rate) as u64, now, 0);
+            if queued {
+                clock.map(track, (5 * rate) as u64, now, 0);
+            }
+        }
+        let mut expected = if queued { 5 * rate } else { 3 * rate };
+        if !queued {
+            // A report exactly on the first delayed packet must not jump.
+            assert!(clock.periodic_report().is_none());
+            tokio::time::advance(Duration::from_millis(300)).await;
+            expected += rate * 3 / 10;
+            clock.map(
+                Track::Audio,
+                expected as u64,
+                TokioInstant::now().into_std(),
+                0,
+            );
+        }
+        assert_eq!(clock.periodic_report().unwrap().sample, expected);
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let next = expected + 5 * rate;
+        clock.map(Track::Video, next as u64, TokioInstant::now().into_std(), 0);
+        assert_eq!(clock.periodic_report().unwrap().sample, next);
+        clock.reset_source(next);
+        assert_eq!(clock.deadline(next), TokioInstant::now());
+        let after_silence = next + AAC_SAMPLES_PER_FRAME as i64;
+        assert_eq!(
+            clock.map(
+                Track::Audio,
+                17,
+                TokioInstant::now().into_std(),
+                after_silence
+            ),
+            after_silence
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn future_source_timestamps_cannot_stall_silence_after_disconnect() {
+    let mut clock = PlaybackClock::new();
+    let next = 30 * MEDIA_CLOCK_RATE as i64;
+    clock.reset_source(next);
+    assert_eq!(next - clock.now(), AAC_SAMPLES_PER_FRAME as i64);
+    assert!(clock.deadline(next) - TokioInstant::now() < Duration::from_millis(22));
 }
 
 #[test]
@@ -1917,24 +2356,24 @@ fn rtsp_interleaved_channels_do_not_overlap_between_tracks() {
     };
 
     assert_eq!(
-        select_rtsp_interleaved_channel(&session, RtspTrack::Video, Some(0)),
+        select_rtsp_interleaved_channel(&session, Track::Video, Some(0)),
         2
     );
     assert_eq!(
-        select_rtsp_interleaved_channel(&session, RtspTrack::Video, Some(2)),
+        select_rtsp_interleaved_channel(&session, Track::Video, Some(2)),
         2
     );
 
     session.video_setup = true;
     session.video_channel = 2;
     assert_eq!(
-        select_rtsp_interleaved_channel(&session, RtspTrack::Audio, Some(2)),
+        select_rtsp_interleaved_channel(&session, Track::Audio, Some(2)),
         0
     );
 
     let empty = RtspSession::default();
     assert_eq!(
-        select_rtsp_interleaved_channel(&empty, RtspTrack::Video, Some(u8::MAX)),
+        select_rtsp_interleaved_channel(&empty, Track::Video, Some(u8::MAX)),
         0
     );
 }
@@ -1963,11 +2402,11 @@ fn rtsp_live_tracks_match_advertised_order() {
         "url=rtsp://example.com/stream/trackID=0;seq=10;rtptime=20,url=rtsp://example.com/stream/trackID=1;seq=30;rtptime=40"
     );
     assert_eq!(
-        select_rtsp_interleaved_channel(&session, RtspTrack::Video, None),
+        select_rtsp_interleaved_channel(&session, Track::Video, None),
         0
     );
     assert_eq!(
-        select_rtsp_interleaved_channel(&session, RtspTrack::Audio, None),
+        select_rtsp_interleaved_channel(&session, Track::Audio, None),
         2
     );
 
@@ -1985,19 +2424,9 @@ fn rtsp_live_tracks_match_advertised_order() {
         "url=rtsp://example.com/stream/trackID=0;seq=30;rtptime=40"
     );
     assert_eq!(
-        select_rtsp_interleaved_channel(&audio_only, RtspTrack::Audio, None),
+        select_rtsp_interleaved_channel(&audio_only, Track::Audio, None),
         0
     );
-}
-
-#[test]
-fn aac_rtp_timestamp_delta_is_one_access_unit() {
-    let mut rtp = RtpState::default();
-    rtp.advance_by(AAC_SAMPLES_PER_FRAME, 123);
-    assert_eq!(rtp.timestamp, 1024);
-    assert_eq!(rtp.sequence, 1);
-    assert_eq!(rtp.packet_count, 1);
-    assert_eq!(rtp.octet_count, 123);
 }
 
 #[tokio::test]
@@ -2105,6 +2534,7 @@ async fn cancelling_a_media_write_closes_the_writer_before_other_writes() {
 #[test]
 fn rtcp_sender_report_contains_counts_and_cname() {
     let rtp = RtpState {
+        ssrc: 0x1234_5678,
         sequence: 7,
         timestamp: 9,
         packet_count: 11,
@@ -2114,7 +2544,6 @@ fn rtcp_sender_report_contains_counts_and_cname() {
     build_rtcp_sender_report(
         &mut packet,
         3,
-        RTP_VIDEO_SSRC,
         (0x1122_3344, 0x5566_7788),
         0x99aa_bbcc,
         &rtp,
@@ -2123,24 +2552,27 @@ fn rtcp_sender_report_contains_counts_and_cname() {
 
     assert_eq!(&packet[..4], &[b'$', 3, 0, 44]);
     assert_eq!(&packet[4..8], &[0x80, 200, 0, 6]);
-    assert_eq!(&packet[8..12], &RTP_VIDEO_SSRC.to_be_bytes());
+    assert_eq!(&packet[8..12], &rtp.ssrc.to_be_bytes());
     assert_eq!(&packet[12..16], &0x1122_3344u32.to_be_bytes());
     assert_eq!(&packet[16..20], &0x5566_7788u32.to_be_bytes());
     assert_eq!(&packet[20..24], &0x99aa_bbccu32.to_be_bytes());
     assert_eq!(&packet[24..28], &11u32.to_be_bytes());
     assert_eq!(&packet[28..32], &13u32.to_be_bytes());
     assert_eq!(&packet[32..36], &[0x81, 202, 0, 3]);
+    assert_eq!(&packet[36..40], &rtp.ssrc.to_be_bytes());
     assert!(packet.windows(4).any(|bytes| bytes == b"test"));
 }
 
-#[test]
-fn rtcp_rtp_timestamp_projects_from_latest_media_time() {
-    assert_eq!(
-        project_rtp_timestamp(90_000, Duration::from_millis(500), H264_CLOCK_RATE),
-        135_000
-    );
-    assert_eq!(
-        project_rtp_timestamp(u32::MAX - 9, Duration::from_secs(1), 10),
-        0
-    );
+#[tokio::test(start_paused = true)]
+async fn silence_deadlines_do_not_accumulate_fractional_sample_error() {
+    let start = TokioInstant::now();
+    let timeline = PlaybackClock::new();
+    for frames in [1, 3, 168_750, 12_150_000] {
+        let sample = frames * AAC_SAMPLES_PER_FRAME as i64;
+        let elapsed = timeline.deadline(sample) - start;
+        assert_eq!(
+            elapsed.as_nanos(),
+            sample as u128 * 1_000_000_000 / AAC_SAMPLE_RATE as u128
+        );
+    }
 }

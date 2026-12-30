@@ -44,6 +44,7 @@ mod media;
 mod rtsp;
 #[cfg(test)]
 mod tests;
+mod timing;
 mod websocket;
 
 use config::{Config, VideoQuality};
@@ -54,15 +55,11 @@ use websocket::stream_ws;
 
 const RTP_VIDEO_PAYLOAD_TYPE: u8 = 96;
 const RTP_AUDIO_PAYLOAD_TYPE: u8 = 97;
-const RTP_AUDIO_SSRC: u32 = 0x5652_4341;
-const RTP_VIDEO_SSRC: u32 = 0x5652_4356;
 const AAC_SAMPLE_RATE: u32 = 48_000;
 const AAC_CHANNELS: u8 = 2;
 const AAC_SAMPLES_PER_FRAME: u32 = 1024;
 const AAC_AUDIO_SPECIFIC_CONFIG: &str = "1190";
 const AAC_SILENCE_ACCESS_UNIT: &[u8] = &[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c];
-const AAC_FRAME_DURATION: Duration =
-    Duration::from_micros((AAC_SAMPLES_PER_FRAME as u64 * 1_000_000) / AAC_SAMPLE_RATE as u64);
 const AAC_MAX_BITRATE_KBPS: usize = 320;
 const AAC_MAX_FRAMES_PER_SECOND: usize = 64;
 const AAC_MAX_ACCESS_UNIT_BYTES: usize = 4 * 1024;

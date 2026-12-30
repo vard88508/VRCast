@@ -173,7 +173,15 @@ async fn two_node_cluster() {
             0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 1, 0x65, 0x89,
         ];
         let frame = |ts: u32| [&[1][..], &ts.to_be_bytes(), &idr].concat();
-        send_ws(&mut publisher, 2, &frame(0)).await;
+        // Join after the video counter has wrapped but the audio counter has not.
+        let video_ts = H264_CLOCK_RATE.wrapping_mul(48_000);
+        let audio_ts = AAC_SAMPLE_RATE.wrapping_mul(48_000);
+        send_ws(
+            &mut publisher,
+            2,
+            &frame(video_ts.wrapping_sub(H264_CLOCK_RATE)),
+        )
+        .await;
         let info = || async {
             serde_json::from_str::<serde_json::Value>(&http_get(nodes[edge].1, "/info").await.1)
                 .unwrap()
@@ -188,6 +196,7 @@ async fn two_node_cluster() {
         expect_duplicate_publisher(nodes[edge].1, &code).await;
         let uri = format!("rtsp://{}/{key}", nodes[edge].2);
         let mut viewers = Vec::new();
+        let mut video_play = String::new();
         let channel = nodes[origin]
             .0
             .channels
@@ -213,7 +222,13 @@ async fn two_node_cluster() {
                 break;
             }
             expect_setup(&mut socket, &url, 0, 200).await;
-            expect_rtsp(&mut socket, "PLAY", &url, "", 200).await;
+            if !audio {
+                expect_setup(&mut socket, &url, 1, 200).await;
+            }
+            let play = expect_rtsp(&mut socket, "PLAY", &url, "", 200).await;
+            if !audio {
+                video_play = play;
+            }
             viewers.push(socket);
             if n == 0 {
                 eventually(|| channel.audio_tx.receiver_count() == 1).await;
@@ -225,20 +240,33 @@ async fn two_node_cluster() {
         assert_eq!(origin_cluster.remote_listeners(&key), VIEWER_LIMIT);
         assert_eq!(channel.audio_tx.receiver_count(), 1);
         eventually(|| channel.video_tx.receiver_count() == 1).await;
-        send_ws(&mut publisher, 2, &frame(90000)).await;
-        send_ws(&mut publisher, 2, &[0, 0, 0, 0, 0, 0x21, 0x12, 0x34, 0x56]).await;
-        for (i, needle) in [(1, &[0x65, 0x89][..]), (0, &[0x21, 0x12, 0x34, 0x56][..])] {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    let (_, p) = read_interleaved(&mut viewers[i]).await;
-                    if p.ends_with(needle) {
-                        break;
+        let aac = &[0x21, 0x12, 0x34, 0x56];
+        send_ws(&mut publisher, 2, &frame(video_ts)).await;
+        send_ws(
+            &mut publisher,
+            2,
+            &[&[0][..], &audio_ts.to_be_bytes(), aac].concat(),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut video, mut audio) = (None, None);
+            let mut idr_received = false;
+            while !idr_received || audio.is_none() {
+                let (ch, packet) = read_interleaved(&mut viewers[1]).await;
+                match ch {
+                    0 => {
+                        idr_received |= packet.ends_with(&[0x65, 0x89]);
+                        video.get_or_insert(packet);
                     }
+                    2 if packet.ends_with(aac) => audio = Some(packet),
+                    _ => {}
                 }
-            })
-            .await
-            .unwrap();
-        }
+            }
+            assert_coincident_start(&video_play, &audio.unwrap(), &video.unwrap());
+            while !read_interleaved(&mut viewers[0]).await.1.ends_with(aac) {}
+        })
+        .await
+        .unwrap();
         let url = format!("rtsp://{}/{key}/audio", nodes[origin].2);
         let mut local = BufReader::new(
             tokio::net::TcpStream::connect(nodes[origin].2)

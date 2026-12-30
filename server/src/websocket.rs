@@ -23,11 +23,11 @@ use super::limits::{
 use super::media::{
     AudioMessage, StreamerMediaFrame, VideoFrame, VideoMessage, parse_streamer_media_frame,
 };
+use super::timing::{IngestClock, Track};
 use super::{
     AAC_ABUSE_BURST_SECS, AAC_ABUSE_MAX_FRAMES_PER_SECOND, AAC_ABUSE_MAX_INGEST_BYTES_PER_SECOND,
-    AAC_INGEST_BURST_SECS, AAC_MAX_FRAMES_PER_SECOND, AAC_MAX_INGEST_BYTES_PER_SECOND,
-    AAC_SAMPLE_RATE, AppState, Channel, Config, H264_CLOCK_RATE, MEDIA_CLOCK_RATE,
-    STREAMER_CONTROL_BURST_SECS, STREAMER_CONTROL_MESSAGES_PER_SECOND,
+    AAC_INGEST_BURST_SECS, AAC_MAX_FRAMES_PER_SECOND, AAC_MAX_INGEST_BYTES_PER_SECOND, AppState,
+    Channel, Config, STREAMER_CONTROL_BURST_SECS, STREAMER_CONTROL_MESSAGES_PER_SECOND,
     STREAMER_LISTENER_UPDATE_INTERVAL, StreamMode, VideoQuality, advance_stream_generation,
     block_streamer_ip_if_blacklisted, cleanup_channel, hash_code, limit_allows,
     max_ws_message_bytes, origin_allowed, password_allowed, peer_id, reserve_channel,
@@ -78,12 +78,6 @@ pub(crate) struct StreamQuery {
     password: Option<String>,
 }
 
-pub(crate) struct MediaTimestampNormalizer {
-    source_clock_rate: u32,
-    previous: Option<u32>,
-    wrap_offset: u64,
-}
-
 async fn close_for_policy(socket: &mut WebSocket, reason: &'static str) {
     let _ = timeout(
         Duration::from_secs(2),
@@ -93,29 +87,6 @@ async fn close_for_policy(socket: &mut WebSocket, reason: &'static str) {
         }))),
     )
     .await;
-}
-
-impl MediaTimestampNormalizer {
-    pub(crate) fn new(source_clock_rate: u32) -> Self {
-        Self {
-            source_clock_rate,
-            previous: None,
-            wrap_offset: 0,
-        }
-    }
-
-    pub(crate) fn normalize(&mut self, source_timestamp: u32) -> u64 {
-        if let Some(previous) = self.previous
-            && source_timestamp < previous
-            && previous - source_timestamp > u32::MAX / 2
-        {
-            self.wrap_offset = self.wrap_offset.saturating_add(1_u64 << 32);
-        }
-        self.previous = Some(source_timestamp);
-
-        let unwrapped = self.wrap_offset.saturating_add(source_timestamp as u64);
-        (unwrapped as u128 * MEDIA_CLOCK_RATE as u128 / self.source_clock_rate as u128) as u64
-    }
 }
 
 struct StreamerGuard {
@@ -350,8 +321,7 @@ async fn streamer_session(mut socket: WebSocket, mut guard: StreamerGuard) {
     let mut video_ingest = TokenBucket::new();
     let mut video_frames_ingest = TokenBucket::new();
     let mut control_ingest = TokenBucket::new();
-    let mut audio_timestamps = MediaTimestampNormalizer::new(AAC_SAMPLE_RATE);
-    let mut video_timestamps = MediaTimestampNormalizer::new(H264_CLOCK_RATE);
+    let mut clock = IngestClock::default();
     let mut frames = 0usize;
     let mut video_frames = 0usize;
     let mut bytes = 0usize;
@@ -544,10 +514,15 @@ async fn streamer_session(mut socket: WebSocket, mut guard: StreamerGuard) {
                         access_unit,
                         source_timestamp,
                     }) => {
+                        let Some(media_timestamp) =
+                            clock.for_delivery(Track::Audio, source_timestamp, received_at, false)
+                        else {
+                            continue;
+                        };
                         let frame_len = access_unit.len();
                         let _ = channel.audio_tx.send(AudioMessage::Frame {
                             access_unit,
-                            media_timestamp: audio_timestamps.normalize(source_timestamp),
+                            media_timestamp,
                             published_at: received_at,
                         });
                         frames += 1;
@@ -585,11 +560,19 @@ async fn streamer_session(mut socket: WebSocket, mut guard: StreamerGuard) {
                             close_for_policy(&mut socket, "video must start with a keyframe").await;
                             break;
                         }
+                        let Some(media_timestamp) = clock.for_delivery(
+                            Track::Video,
+                            source_timestamp,
+                            received_at,
+                            keyframe,
+                        ) else {
+                            continue;
+                        };
                         let frame_len = access_unit.len();
                         let frame = VideoFrame {
                             access_unit,
                             keyframe,
-                            media_timestamp: video_timestamps.normalize(source_timestamp),
+                            media_timestamp,
                             published_at: received_at,
                         };
                         let _ = channel.video_tx.send(VideoMessage::Frame(frame));

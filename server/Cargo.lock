@@ -12,6 +12,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "hyper-util",
+ "rand",
  "rustls",
  "rustls-webpki",
  "serde",
