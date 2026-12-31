@@ -201,7 +201,7 @@ To pause: `sudo systemctl stop VRCast.service`. To uninstall:
 
 ```sh
 sudo systemctl disable --now VRCast.service
-sudo rm /etc/systemd/system/VRCast.service /opt/vrcast/VRCast
+sudo rm -f /etc/systemd/system/VRCast.service /opt/vrcast/VRCast /opt/vrcast/VRCast.old
 sudo systemctl daemon-reload
 ```
 
