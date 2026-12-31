@@ -130,17 +130,70 @@ Edit `/opt/vrcast/VRCast.conf` with `sudoedit`, then run `sudo systemctl restart
 
 ## Update
 
-From the **source checkout's `server/` directory**, not `/opt/vrcast`:
-
+Create `~/update-vrcast.sh` as the **same user that built VRCast**. If your source checkout is not in `~/VRCast`, adjust `SRC`:
+ 
 ```sh
+#!/usr/bin/env bash
+# Update VRCast from source and restart the service.
+set -euo pipefail
+ 
+SRC="$HOME/VRCast/server"
+BIN=/opt/vrcast/VRCast
+SERVICE=VRCast.service
+ 
+cd "$SRC"
+old=$(git rev-parse HEAD)
 git pull --ff-only
+git --no-pager log --oneline "$old..HEAD"
+ 
+# Show changed default settings at the end, even if the update fails.
+changes=$(git diff -U0 "$old..HEAD" -- .env.example | grep '^[-+][A-Z]' || true)
+show_changes() {
+    if [ -n "$changes" ]; then
+        printf '\n%s\n' "NOTE: This update changed the example settings (- old, + new):"
+        printf '%s\n' "$changes"
+        echo "Your settings were not modified. New options use their defaults, but"
+        echo "renamed or removed ones may be ignored. Check /opt/vrcast/VRCast.conf."
+    fi
+}
+trap show_changes EXIT
 cargo build --release --locked
-sudo install -m 0755 target/release/VRCast /opt/vrcast/VRCast.new
-sudo mv /opt/vrcast/VRCast.new /opt/vrcast/VRCast
-sudo systemctl restart VRCast.service
+ 
+if sudo cmp -s target/release/VRCast "$BIN"; then
+    echo "Already up to date, service not restarted."
+    exit 0
+fi
+ 
+# Keep the previous binary, then swap in the new one.
+sudo cp -p "$BIN" "$BIN.old"
+sudo install -m 0755 target/release/VRCast "$BIN.new"
+sudo mv -f "$BIN.new" "$BIN"
+ 
+# Roll back if the service does not stay up.
+if sudo systemctl restart "$SERVICE" && sleep 5 && systemctl is-active --quiet "$SERVICE"; then
+    echo "Update done, $SERVICE is running."
+else
+    echo "ERROR: $SERVICE failed to start, restoring the previous binary." >&2
+    sudo mv -f "$BIN.old" "$BIN"
+    sudo systemctl restart "$SERVICE" || true
+    echo "Check: sudo journalctl -u $SERVICE -n 50" >&2
+    exit 1
+fi
 ```
-
-Only the binary is replaced. Settings stay in place; active streams disconnect on restart.
+ 
+Make it executable once:
+ 
+```sh
+chmod 0700 ~/update-vrcast.sh
+```
+ 
+Then run it for every update, without `sudo`; it asks for `sudo` only when needed:
+ 
+```sh
+~/update-vrcast.sh
+```
+ 
+Only the binary is replaced; the previous one is kept as `/opt/vrcast/VRCast.old`. Settings stay in place; active streams disconnect on restart. If nothing changed, the service is not restarted. If the example settings changed, the script lists them at the end so you can check your `VRCast.conf`.
 
 ## Stop or uninstall
 
@@ -148,7 +201,7 @@ To pause: `sudo systemctl stop VRCast.service`. To uninstall:
 
 ```sh
 sudo systemctl disable --now VRCast.service
-sudo rm /etc/systemd/system/VRCast.service /opt/vrcast/VRCast
+sudo rm -f /etc/systemd/system/VRCast.service /opt/vrcast/VRCast /opt/vrcast/VRCast.old
 sudo systemctl daemon-reload
 ```
 
